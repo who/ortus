@@ -32,6 +32,22 @@ def pinned_model_slug(model: str, effort: str) -> str:
     return f"{model}-{effort}"
 
 
+def listed_model_slugs(table: str) -> tuple[str, ...]:
+    """The slug that leads each line of an `agy models` table.
+
+    agy prints one model per line, a slug followed by a display name such as
+    `Gemini 4 Neon (High)`. Splitting the whole table on whitespace reported
+    every word of those names as a model of its own, so the parse keeps only
+    the first field of each non-blank line.
+    """
+    slugs: list[str] = []
+    for line in table.splitlines():
+        fields = line.split(maxsplit=1)
+        if fields:
+            slugs.append(fields[0])
+    return tuple(slugs)
+
+
 def _run(argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         argv,
@@ -46,7 +62,7 @@ def _run(argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
 def probe_agy_models(
     binary: str, model: str, effort: str, *, timeout: float = 20.0
 ) -> tuple[str, ...]:
-    """The tokens `agy models` prints, once the pinned slug is among them.
+    """The slugs `agy models` lists, once the pinned slug is among them.
 
     Raises `models-failed` when the command cannot run, times out or exits
     nonzero, and `model-missing` when it answers without the slug.
@@ -71,7 +87,7 @@ def probe_agy_models(
             + (f": {detail}" if detail else ""),
             SIGN_IN_REMEDIATION,
         )
-    listed = tuple((proc.stdout or "").split())
+    listed = listed_model_slugs(proc.stdout or "")
     slug = pinned_model_slug(model, effort)
     if slug not in listed:
         raise AgyPreflightError(

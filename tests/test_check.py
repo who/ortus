@@ -2082,6 +2082,52 @@ def test_check_agy_missing_model_names_the_plan_remedy(
     assert "Google AI Pro or Ultra" in row.message
 
 
+def test_check_agy_unknown_model_fails_only_the_model_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A model typo is not a login failure: the sign-in probe never runs."""
+    repo = _healthy_agy_repo(tmp_path)
+    prompted: list[list[str]] = []
+    _agy_rows_with(
+        monkeypatch,
+        {"models": (0, "gemini-3-flash-low  Gemini 3 Flash (Low)\n"), "-p": (1, "")},
+    )
+    fake_run = check_mod.subprocess.run
+
+    def _record(args, *a, **k):
+        if len(args) > 1 and args[1] == "-p":
+            prompted.append(list(args))
+        return fake_run(args, *a, **k)
+
+    monkeypatch.setattr(check_mod.subprocess, "run", _record)
+    rows = {r.name: r for r in check_mod._run_all(repo, "agy")}
+    model_row = rows[check_mod.AGY_MODEL_ROW]
+    signin_row = rows[check_mod.AGY_SIGNIN_ROW]
+    assert not model_row.ok and model_row.level == "strict"
+    assert "gemini-4-neon-high" in model_row.message
+    assert signin_row.level == "info"
+    assert "not signed in" not in signin_row.message
+    assert "sign in" not in signin_row.message
+    assert prompted == []
+
+
+def test_check_agy_listing_keeps_display_names_whole(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _healthy_agy_repo(tmp_path)
+    table = (
+        "gemini-3-flash-low   Gemini 3 Flash (Low)\n"
+        "\n"
+        "gemini-4-neon-low    Gemini 4 Neon (Low)\n"
+    )
+    _agy_rows_with(monkeypatch, {"models": (0, table), "-p": (0, "PONG")})
+    row = {r.name: r for r in check_mod._run_all(repo, "agy")}[check_mod.AGY_MODEL_ROW]
+    assert not row.ok
+    assert "listed: gemini-3-flash-low, gemini-4-neon-low —" in row.message
+    for word in ("Gemini", "Neon", "(Low)"):
+        assert word not in row.message
+
+
 def test_check_agy_signed_out_and_failed_models_say_sign_in(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

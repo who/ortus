@@ -789,14 +789,20 @@ def _opencode_endpoint_row(name: str, local: LocalConfig) -> CheckResult:
     return CheckResult(name, True, f"reachable; model {local.model} served")
 
 
-def _agy_models_row(binary: str, model: str, effort: str) -> CheckResult:
-    """`agy models` lists the implement profile's pinned slug."""
+def _agy_models_row(
+    binary: str, model: str, effort: str
+) -> tuple[CheckResult, str | None]:
+    """`agy models` lists the implement profile's pinned slug.
+
+    Returns the row with the preflight kind that failed it, or None on a pass.
+    """
     try:
         probe_agy_models(binary, model, effort)
     except AgyPreflightError as exc:
-        return CheckResult(AGY_MODEL_ROW, False, str(exc))
-    return CheckResult(
-        AGY_MODEL_ROW, True, f"{pinned_model_slug(model, effort)} listed"
+        return CheckResult(AGY_MODEL_ROW, False, str(exc)), exc.kind
+    return (
+        CheckResult(AGY_MODEL_ROW, True, f"{pinned_model_slug(model, effort)} listed"),
+        None,
     )
 
 
@@ -828,7 +834,20 @@ def check_agy_rows(repo: Path) -> list[CheckResult]:
         ]
     model = profile.model or ""
     effort = profile.reasoning_effort or ""
-    return [_agy_models_row(binary, model, effort), _agy_signin_row(binary, model)]
+    models_row, failed_kind = _agy_models_row(binary, model, effort)
+    if failed_kind == "model-missing":
+        # The sign-in probe prompts on the pinned model, and agy rejects an
+        # unlisted one with the same exit a signed-out CLI gives, so running it
+        # would report a model typo as a login failure.
+        signin_row = CheckResult(
+            AGY_SIGNIN_ROW,
+            False,
+            "skipped: pinned model is not listed",
+            level="info",
+        )
+    else:
+        signin_row = _agy_signin_row(binary, model)
+    return [models_row, signin_row]
 
 
 def _opencode_mcp_row(
