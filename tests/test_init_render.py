@@ -496,6 +496,34 @@ def test_blocks_render_the_repo_codegraph_policy(mode: str) -> None:
         assert codegraph_section(mode) in render_block(block, codegraph=mode)
 
 
+@pytest.mark.parametrize("mode", ["required", "auto"])
+def test_agents_block_codegraph_policy_searches_codegraph_first(mode: str) -> None:
+    rendered = render_block("agents", codegraph=mode)
+    assert rendered.count("### CodeGraph") == 1
+    section = " ".join(codegraph_section(mode).split())
+    assert "first, before grep, `rg`" in section
+    for command in ("codegraph explore", "codegraph query", "codegraph node"):
+        assert command in section
+    assert "Fall back to grep or `rg` only when CodeGraph cannot answer" in section
+
+
+def test_agents_block_codegraph_off_does_not_search_codegraph_first() -> None:
+    rendered = render_block("agents", codegraph="off")
+    assert rendered.count("### CodeGraph") == 1
+    assert "first" not in codegraph_section("off")
+    assert "Use grep and Read" in codegraph_section("off")
+    assert "codegraph explore" not in rendered
+
+
+@pytest.mark.parametrize("mode", ["required", "auto", "off"])
+def test_agents_block_carries_a_no_pager_directive(mode: str) -> None:
+    rendered = render_block("agents", codegraph=mode)
+    assert "### No pagers" in rendered
+    assert "git --no-pager" in rendered
+    assert "GIT_PAGER=cat" in rendered
+    assert "Never let git or any other command open a pager" in rendered
+
+
 def test_bd_claim_command_matches_the_bundled_goal_prompt(tmp_path: Path) -> None:
     """One claim command, whether the agent reads AGENTS.md or runs /goal."""
     resolved = resolve_prompt("goal-prompt", repo=tmp_path, home=tmp_path)
@@ -507,7 +535,7 @@ def test_bd_claim_command_matches_the_bundled_goal_prompt(tmp_path: Path) -> Non
 # so editing what a block teaches without bumping its schema fails here. Bump
 # BLOCK_SCHEMAS[<block>] and re-pin the digest in the same commit.
 PINNED_BLOCK_TEMPLATES: dict[str, tuple[int, str]] = {
-    "agents": (5, "68dfcba9aaa92f69cdbbdad8aff3336ab6012f850b7d680732dcdafd0fda2094"),
+    "agents": (6, "83366db5acb7ab1bb4d348ae0788584443589b90393fa8fad33c883088b9017e"),
     "pointer": (1, "e20aa4135de14e37eb79a5c589277750c37cfafbd16c8a4d7378a99ac606601a"),
 }
 

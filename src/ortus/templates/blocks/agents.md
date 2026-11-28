@@ -68,6 +68,12 @@ ortus grind . -c "<custom condition>"    # custom per-iteration task text
 
 {CODEGRAPH_SECTION}
 
+### No pagers
+
+Never let git or any other command open a pager: a pager waits for a key
+nobody will press and freezes the session. Run `git --no-pager log`, or set
+`GIT_PAGER=cat` and `PAGER=cat`, for any command that might page its output.
+
 ### Session-close protocol
 
 Before saying "done", verify:

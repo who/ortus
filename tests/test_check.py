@@ -897,6 +897,21 @@ def test_check_reports_an_older_schema_as_schema_drift(tmp_path: Path) -> None:
     assert "ortus init --force" in result.message
 
 
+def test_check_flags_an_agents_schema_5_block_as_stale(tmp_path: Path) -> None:
+    """A repo still carrying the schema-5 agents block is told to refresh it."""
+    repo = _healthy_repo(tmp_path)
+    assert BLOCK_SCHEMAS["agents"] == 6
+    older = render_block("agents").replace(
+        "block=agents schema=6", "block=agents schema=5", 1
+    )
+    (repo / "AGENTS.md").write_text(older + "\n", encoding="utf-8")
+    result = check_mod.check_agent_file(repo, MANAGED_FILES[0])
+    assert not result.ok
+    assert "schema drift" in result.message
+    assert "schema=6" in result.message
+    assert "ortus init --force" in result.message
+
+
 def test_check_leaves_a_newer_schema_alone_with_a_warning(tmp_path: Path) -> None:
     """A block from a newer ortus is reported, never failed or rewritten."""
     repo = _healthy_repo(tmp_path)

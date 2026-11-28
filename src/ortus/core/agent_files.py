@@ -38,7 +38,7 @@ BD_CLAIM_COMMAND = "bd update <id> --status=in_progress"
 
 #: Schema integer per block. Bump when the rendered body changes meaning; the
 #: drift gate in the test suite fails a body edit that forgets to.
-BLOCK_SCHEMAS: dict[str, int] = {"agents": 5, "pointer": 1}
+BLOCK_SCHEMAS: dict[str, int] = {"agents": 6, "pointer": 1}
 
 
 @dataclass(frozen=True)
@@ -80,21 +80,27 @@ CODEGRAPH_SECTIONS: dict[str, str] = {
     "required": (
         "### CodeGraph\n"
         "\n"
-        "CodeGraph is a prerequisite of this repo, not an enhancement. Ask it\n"
-        "before grep, find, or opening files: the `codegraph_explore` MCP tool\n"
-        "when it is registered, `codegraph explore \"<symbols or question>\"`\n"
-        "otherwise. A missing CLI, index, or MCP capability is fatal under\n"
+        "CodeGraph is a prerequisite of this repo, not an enhancement. Search\n"
+        "with it first, before grep, `rg`, find, or opening files: the\n"
+        "registered CodeGraph MCP tools (such as `codegraph_explore`) when they\n"
+        "are available, otherwise `codegraph explore \"<symbols or question>\"`,\n"
+        "`codegraph query`, or `codegraph node`. Fall back to grep or `rg` only\n"
+        "when CodeGraph cannot answer a search, and say so in the work you\n"
+        "report. A missing CLI, index, or MCP capability is fatal under\n"
         "`codegraph = \"required\"` — stop and report the missing prerequisite\n"
         "instead of falling back to a slower search."
     ),
     "auto": (
         "### CodeGraph\n"
         "\n"
-        "Reach for CodeGraph before grep, find, or opening files: the\n"
-        "`codegraph_explore` MCP tool when it is registered, `codegraph explore\n"
-        "\"<symbols or question>\"` otherwise. Under `codegraph = \"auto\"` a\n"
-        "missing CLI, index, or MCP capability is not fatal — fall back to grep\n"
-        "and Read and say so in the work you report."
+        "Search with CodeGraph first, before grep, `rg`, find, or opening files:\n"
+        "the registered CodeGraph MCP tools (such as `codegraph_explore`) when\n"
+        "they are available, otherwise `codegraph explore \"<symbols or\n"
+        "question>\"`, `codegraph query`, or `codegraph node`. Fall back to grep\n"
+        "or `rg` only when CodeGraph cannot answer a search, and say so in the\n"
+        "work you report. Under `codegraph = \"auto\"` a missing CLI, index, or\n"
+        "MCP capability is not fatal — fall back to grep and Read and say so in\n"
+        "the work you report."
     ),
     "off": (
         "### CodeGraph\n"

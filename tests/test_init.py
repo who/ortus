@@ -584,6 +584,21 @@ def test_init_writes_both_managed_blocks(tmp_path: Path) -> None:
     assert not (target / "AGENTS.override.md").exists()
 
 
+def test_init_writes_agents_schema_6_with_no_pager_and_codegraph_first(
+    tmp_path: Path,
+) -> None:
+    """A fresh init carries schema 6 with both search and pager directives."""
+    target = tmp_path / "schema6"
+    result = runner.invoke(app, ["init", str(target)])
+    assert result.exit_code == 0, result.stdout + result.stderr
+    block = read_block(target / "AGENTS.md", "agents")
+    assert block is not None
+    assert block.schema == 6
+    text = " ".join((target / "AGENTS.md").read_text(encoding="utf-8").split())
+    assert "git --no-pager" in text
+    assert "first, before grep, `rg`" in text
+
+
 @pytest.mark.parametrize("backend", ["codex", "grok"])
 def test_init_keeps_claude_md_for_every_backend(tmp_path: Path, backend: str) -> None:
     """The pointer file is repo instructions, not Claude backend configuration."""

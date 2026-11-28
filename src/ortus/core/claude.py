@@ -213,6 +213,26 @@ class ClaudeRunner:
         )
 
 
+#: Pager variables every worker gets when the operator has not set them. A
+#: headless worker that runs `git log` under `less` freezes until someone
+#: sends `q`, so the child's pager is `cat` unless a non-empty value is
+#: already present.
+PAGER_DEFAULTS: dict[str, str] = {"GIT_PAGER": "cat", "PAGER": "cat"}
+
+
+def with_pager_defaults(env: dict[str, str]) -> dict[str, str]:
+    """Return `env` with each unset or empty pager variable set to `cat`.
+
+    An empty string counts as unset, matching how `load_user_ortus_env`
+    fills missing values; a non-empty operator value is kept.
+    """
+
+    for key, value in PAGER_DEFAULTS.items():
+        if not env.get(key):
+            env[key] = value
+    return env
+
+
 def _spawn_logged(
     argv: list[str],
     *,
@@ -237,7 +257,7 @@ def _spawn_logged(
     """
 
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    env = {**os.environ, **extra_env}
+    env = with_pager_defaults({**os.environ, **extra_env})
     if readonly:
         env.update(
             {

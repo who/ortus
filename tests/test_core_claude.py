@@ -372,3 +372,56 @@ def test_extra_env_reaches_the_spawned_agent(tmp_path: Path) -> None:
     rc = runner.run("hello", repo=tmp_path, log_path=log)
     assert rc == 0
     assert "marker=set" in log.read_text()
+
+
+_PAGER_ECHO_SHIM = (
+    "import os\n"
+    "print('git_pager=' + os.environ.get('GIT_PAGER', '<unset>'))\n"
+    "print('pager=' + os.environ.get('PAGER', '<unset>'))\n"
+)
+
+
+@pytest.mark.parametrize("readonly", [False, True])
+@pytest.mark.parametrize("inherited", [None, ""])
+def test_spawn_pager_defaults_when_unset(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    readonly: bool,
+    inherited: str | None,
+) -> None:
+    """Unset or empty pager variables become `cat`, verify spawns included."""
+    for key in ("GIT_PAGER", "PAGER"):
+        if inherited is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, inherited)
+    shim = make_inline_python_shim(tmp_path, "pager-echo", _PAGER_ECHO_SHIM)
+    log = tmp_path / "pager.log"
+    rc = _spawn_logged(
+        [str(shim)], repo=tmp_path, log_path=log, extra_env={}, readonly=readonly
+    )
+    assert rc == 0
+    lines = log.read_text().splitlines()
+    assert "git_pager=cat" in lines
+    assert "pager=cat" in lines
+
+
+def test_spawn_pager_preserves_user_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A process value and an extra_env value each win for their variable."""
+    monkeypatch.setenv("GIT_PAGER", "less")
+    monkeypatch.delenv("PAGER", raising=False)
+    shim = make_inline_python_shim(tmp_path, "pager-echo", _PAGER_ECHO_SHIM)
+    log = tmp_path / "pager.log"
+    assert _spawn_logged(
+        [str(shim)], repo=tmp_path, log_path=log, extra_env={}
+    ) == 0
+    assert {"git_pager=less", "pager=cat"} <= set(log.read_text().splitlines())
+
+    monkeypatch.delenv("GIT_PAGER", raising=False)
+    log2 = tmp_path / "pager2.log"
+    assert _spawn_logged(
+        [str(shim)], repo=tmp_path, log_path=log2, extra_env={"PAGER": "more"}
+    ) == 0
+    assert {"git_pager=cat", "pager=more"} <= set(log2.read_text().splitlines())
