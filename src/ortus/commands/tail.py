@@ -1014,6 +1014,130 @@ def _render_grok_object(
     return []
 
 
+#: The agy `step_update` kinds that are not tool steps. Anything else is a
+#: tool step and only shows under `-t`.
+AGY_AGENT_STEP = "agent_response"
+AGY_USER_STEP = "user_input"
+
+
+def _agy_tool_detail(step: dict) -> str:
+    """The tool name and its parameters, as the captured tool steps record them."""
+    info = step.get("tool_info")
+    info = info if isinstance(info, dict) else {}
+    name = step.get("tool_name") or info.get("name")
+    parts = [str(name)] if name else []
+    params = info.get("parameters")
+    if params not in (None, "", {}):
+        parts.append(_truncate(params, 200))
+    error = info.get("error")
+    if isinstance(error, dict) and error.get("message"):
+        parts.append("error=" + _truncate(" ".join(str(error["message"]).split()), 200))
+    return " ".join(parts)
+
+
+def _render_agy_result(result: dict, palette: _Palette) -> str:
+    usage = result.get("usage")
+    usage = usage if isinstance(usage, dict) else {}
+    status = str(result.get("status") or "?")
+    duration = result.get("duration_seconds")
+    pieces = ["result", status]
+    if isinstance(duration, (int, float)) and not isinstance(duration, bool):
+        pieces.append(f"{duration:.2f}s")
+    pieces.append(f"turns={result.get('num_turns', '-')}")
+    pieces.append(f"in={usage.get('input_tokens', '-')}")
+    pieces.append(f"out={usage.get('output_tokens', '-')}")
+    pieces.append(f"cache_read={usage.get('cache_read_tokens', '-')}")
+    denied = result.get("denied_actions")
+    if isinstance(denied, list) and denied:
+        pieces.append(f"denied={len(denied)}")
+    ok = status == "SUCCESS" and not denied
+    colour = palette.green if ok else palette.red
+    return _wrap(" ".join(pieces), palette.bold, colour, reset=palette.reset)
+
+
+def _render_agy_object(
+    obj: dict,
+    *,
+    palette: _Palette,
+    show_tools: bool,
+    assistant_only: bool,
+) -> str | None:
+    """Render one agy `--output-format stream-json` event; None when filtered.
+
+    An event this decoder does not know returns None so the caller can show
+    the raw line instead of dropping it.
+    """
+    event = obj.get("event")
+    body = obj.get(event) if isinstance(event, str) else None
+    if not isinstance(body, dict):
+        return None
+
+    if event == "init":
+        return _wrap(
+            f"agy init model={body.get('model', '?')} cwd={body.get('cwd', '?')}",
+            palette.bold,
+            palette.magenta,
+            reset=palette.reset,
+        )
+
+    if event == "result":
+        return _render_agy_result(body, palette)
+
+    if event != "step_update":
+        return None
+
+    step_type = str(body.get("step_type") or "?")
+    state = str(body.get("state") or "?")
+    if step_type == AGY_AGENT_STEP:
+        # Agent text is printed as the model wrote it: no prefix per delta
+        # and never truncated. A delta that is only a line break carries no
+        # text once the line itself ends.
+        delta = body.get("text_delta")
+        text = "" if delta is None else str(delta).rstrip("\n")
+        if not text:
+            return ""
+        return _wrap(text, palette.green, reset=palette.reset)
+    if step_type == AGY_USER_STEP:
+        if assistant_only:
+            return ""
+        return _wrap(f"user input {state}", palette.blue, reset=palette.reset)
+    if not show_tools:
+        return ""
+    line = f"  tool   {step_type} {state}"
+    detail = _agy_tool_detail(body)
+    if detail:
+        line += f" {detail}"
+    colour = palette.red if state == "ERROR" else palette.yellow
+    return _wrap(line, colour, reset=palette.reset)
+
+
+def _format_agy_line(
+    line: str,
+    *,
+    show_tools: bool,
+    assistant_only: bool = False,
+    palette: _Palette = _NO_COLOR_PALETTE,
+) -> str | None:
+    """Render one agy stream-json line; None when filtered out.
+
+    A line that is not an agy event (a stderr notice, an ortus marker, a
+    half-written last line during follow) falls back to the plain renderer so
+    it stays visible.
+    """
+    line = line.rstrip("\n")
+    if not line:
+        return None
+    obj = _json_object(line) if line.startswith("{") else None
+    if obj is None:
+        return _render_plain(line, palette)
+    rendered = _render_agy_object(
+        obj, palette=palette, show_tools=show_tools, assistant_only=assistant_only
+    )
+    if rendered is None:
+        return _render_plain(line, palette)
+    return rendered or None
+
+
 def _join_rendered(pieces: list[str]) -> str | None:
     if not pieces:
         return None
@@ -1028,6 +1152,7 @@ def _format_line(
     assistant_only: bool = False,
     palette: _Palette = _NO_COLOR_PALETTE,
     grok: _GrokCoalesce | None = None,
+    agy: bool = False,
 ) -> str | None:
     """Render one stream-json line; returns None when filtered out.
 
@@ -1037,7 +1162,17 @@ def _format_line(
 
     Pass a shared `grok` buffer (one per `_LogStream`) to coalesce consecutive
     thought/text crumbs. Without one, each Grok crumb flushes immediately.
+
+    `agy` routes the line to the agy decoder, whose events share no shape
+    with Claude's stream-json.
     """
+    if agy:
+        return _format_agy_line(
+            line,
+            show_tools=show_tools,
+            assistant_only=assistant_only,
+            palette=palette,
+        )
     line = line.rstrip("\n")
     if not line:
         return None
@@ -1238,6 +1373,7 @@ def _follow(
     lines: int = DEFAULT_ATTACH_LINES,
     follow_all: bool = False,
     opencode: bool = False,
+    agy: bool = False,
 ) -> None:
     """Polling tail. `iterations<0` runs forever; finite values for tests.
 
@@ -1336,6 +1472,7 @@ def _follow(
                             assistant_only=assistant_only,
                             palette=palette,
                             grok=stream.grok,
+                            agy=agy,
                         )
                     if rendered is not None:
                         out.write(rendered + "\n")
@@ -1399,7 +1536,7 @@ def tail(
     backend: Optional[str] = typer.Option(
         None,
         "--backend",
-        help="Log backend (claude|codex|grok|local|opencode); defaults from .ortusrc.",
+        help="Log backend (claude|codex|grok|local|opencode|agy); defaults from .ortusrc.",
     ),
     lines: int = typer.Option(
         DEFAULT_ATTACH_LINES,
@@ -1455,5 +1592,6 @@ def tail(
         # `local` is opencode under its older name, so its log is one too.
         codex=resolved_backend == "codex",
         opencode=resolved_backend in LOCAL_TABLE_BACKENDS,
+        agy=resolved_backend == "agy",
         lines=lines,
     )
