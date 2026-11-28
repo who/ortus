@@ -623,11 +623,32 @@ def grok_crumbs(crumbs: tuple[Crumb, ...]) -> bool:
     return any(crumb.kind in GROK_CRUMB_TYPES for crumb in crumbs)
 
 
+#: The top-level `event` names agy's `--output-format stream-json` writes.
+#: Each line nests its body under a key of the same name.
+AGY_EVENT_NAMES = frozenset({"init", "step_update", "result"})
+
+
+def is_agy_event(payload: object) -> bool:
+    """True when `payload` is a parsed agy stream-json event.
+
+    agy keys its lines on `event`, never `type`, and carries the body as a
+    dict under that same name, so `{"event": "result", "result": {...}}` is
+    agy while a bare `{"event": "result"}` is not.
+    """
+
+    if not isinstance(payload, dict):
+        return False
+    name = payload.get("event")
+    return name in AGY_EVENT_NAMES and isinstance(payload.get(name), dict)
+
+
 def log_backend(events: tuple[LogEvent, ...], crumbs: tuple[Crumb, ...] = ()) -> str:
     """Backend implied by parsed event types, or empty when none have spoken.
 
-    Tested in the order opencode, grok, codex, claude; the first vocabulary
-    seen names the run. opencode goes before grok because both carry a
+    Tested in the order agy, opencode, grok, codex, claude; the first
+    vocabulary seen names the run. agy goes first because its lines carry
+    `event` rather than `type`, and its `result` must never be read as the
+    Claude kind of the same name. opencode goes before grok because both carry a
     `text` type: `is_grok_event` already declines the opencode `part`
     envelope, so the order is belt and braces rather than the fix. A log
     holding two vocabularies (a run whose backend changed mid-log) is named
@@ -635,6 +656,8 @@ def log_backend(events: tuple[LogEvent, ...], crumbs: tuple[Crumb, ...] = ()) ->
     """
 
     payloads = [event.payload for event in events if event.payload]
+    if any(is_agy_event(payload) for payload in payloads):
+        return "agy"
     if any(is_opencode_event(payload) for payload in payloads):
         return "opencode"
     if grok_crumbs(crumbs) or any(is_grok_event(payload) for payload in payloads):

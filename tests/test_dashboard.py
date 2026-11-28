@@ -2966,3 +2966,63 @@ def test_log_without_a_failure_marker_keeps_the_sparse_frame(tmp_path: Path) -> 
     assert app.crumbs == ()
     assert frame.crumbs == ""
     assert app.grok is False
+
+
+_AGY_FIXTURE = Path(__file__).resolve().parent / "fixtures" / "agy-stream-events.jsonl"
+
+
+def _agy_events() -> tuple[LogEvent, ...]:
+    events = []
+    for line in _AGY_FIXTURE.read_text(encoding="utf-8").splitlines():
+        event = classify_line(line)
+        assert event is not None
+        events.append(event)
+    return tuple(events)
+
+
+def test_agy_log_backend_names_agy_from_its_events() -> None:
+    """AC-1: the captured agy stream names agy, ahead of every other vocabulary."""
+
+    events = _agy_events()
+    assert all(dash.is_agy_event(event.payload) for event in events)
+    assert dash.log_backend(events) == "agy"
+
+    result_only = tuple(
+        event for event in events if event.payload.get("event") == "result"
+    )
+    assert result_only
+    assert dash.log_backend(result_only) == "agy"
+
+    claude_event = _event({"type": "assistant", "message": {"content": []}})
+    opencode_events = _opencode_events()
+    assert dash.log_backend((claude_event,) + events) == "agy"
+    assert dash.log_backend(opencode_events + events) == "agy"
+
+    assert not dash.is_agy_event({"event": "result"})
+    assert not dash.is_agy_event({"event": "result", "result": "PONG"})
+    assert not dash.is_agy_event({"event": "other", "other": {}})
+    assert not dash.is_agy_event({"type": "result", "result": {}})
+    assert dash.log_backend((_event({"event": "result"}),)) == ""
+    assert dash.log_backend(()) == ""
+
+
+def test_agy_named_run_shows_no_backend_conflict(tmp_path: Path) -> None:
+    """AC-1: an agy start line over agy events names agy with no PLAN-GAP line."""
+
+    assert dash.backend_conflict("agy", "agy") == ""
+    assert "event backend=agy" in dash.backend_conflict("claude", "agy")
+
+    body = _AGY_FIXTURE.read_text(encoding="utf-8")
+    repo = _painted_repo(tmp_path, "agy-named", body, backend="agy")
+    assert dash.named_backend(repo) == "agy"
+    app = dash.DashboardApp(repo, refresh_seconds=3600)
+    frame = app.advance()
+    assert app.conflict == ""
+    assert not any("PLAN-GAP" in warning for warning in frame.warnings)
+    assert app.grok is False
+
+    repo = _painted_repo(tmp_path, "claude-named-agy", body, backend="claude")
+    app = dash.DashboardApp(repo, refresh_seconds=3600)
+    app.advance()
+    assert "named backend=claude" in app.conflict
+    assert "event backend=agy" in app.conflict
