@@ -27,6 +27,7 @@ with the loopback shim that flattened namespace tools for it, is retired.
 
 from __future__ import annotations
 
+import math
 import os
 import json
 from collections.abc import Callable, Mapping
@@ -304,6 +305,172 @@ class GrokRunner:
         """No Ortus-owned read-only wrapper to probe."""
 
         return None
+
+
+#: The model and effort every agy launch pins when the profile leaves them unset.
+AGY_DEFAULT_MODEL = "gemini-4-neon"
+AGY_DEFAULT_EFFORT = "high"
+#: The per-launch allow list a write worker needs to session-close: headless
+#: agy cannot prompt, so a tool outside this list is soft-denied with exit 0.
+AGY_WRITE_SETTINGS: dict[str, Any] = {
+    "permissions": {"allow": ["command(git)", "command(bd)"]}
+}
+#: The line appended to the log when a launch was soft-denied; the failure
+#: taxonomy matches its prefix and files the window as ``permission_denied``.
+AGY_DENIAL_MARKER = (
+    "ortus: agy auto-denied a {action} permission ({display_name}); add an "
+    "allow rule under permissions.allow or run it interactively"
+)
+_AGY_DENIAL_NOTICE = "jetski: no output produced"
+_AGY_READONLY_REFUSAL = (
+    "agy has no proven read-only posture yet; run read-only phases "
+    "(ortus dream) on claude"
+)
+
+
+def _agy_denied_action(text: str) -> dict[str, str] | None:
+    """Return the first soft-denied action this launch's log slice records.
+
+    Two signals count: a ``result`` event carrying a non-empty
+    ``denied_actions`` list, and agy's stderr notice. A line that does not
+    parse (a truncated final write) is skipped. The notice alone names no
+    action, so it reports ``command`` / ``unknown``.
+    """
+
+    noticed = False
+    for line in text.splitlines():
+        if _AGY_DENIAL_NOTICE in line:
+            noticed = True
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or event.get("event") != "result":
+            continue
+        result = event.get("result")
+        denied = result.get("denied_actions") if isinstance(result, dict) else None
+        if isinstance(denied, list) and denied:
+            first = denied[0] if isinstance(denied[0], dict) else {}
+            return {
+                "action": str(first.get("action") or "command"),
+                "display_name": str(first.get("display_name") or "unknown"),
+            }
+    if noticed:
+        return {"action": "command", "display_name": "unknown"}
+    return None
+
+
+@dataclass
+class AgyRunner:
+    """Run one headless Antigravity CLI worker and log its stream-json stream.
+
+    Sibling of GrokRunner, not a subclass. agy exits 0 when headless mode
+    auto-denies a tool it cannot prompt for, so ``run`` reads back what this
+    launch wrote and turns that soft-deny into a nonzero exit.
+    """
+
+    agy_binary: str = "agy"
+    extra_env: dict[str, str] = field(default_factory=dict)
+    codegraph: CodeGraphCapability | None = None
+    settings: dict[str, Any] = field(
+        default_factory=lambda: json.loads(json.dumps(AGY_WRITE_SETTINGS))
+    )
+
+    def configure_codegraph(self, capability: CodeGraphCapability | None) -> None:
+        """Store the outer probe result; agy CodeGraph wiring is out of scope."""
+        self.codegraph = capability
+
+    def build_argv(
+        self,
+        prompt: str,
+        *,
+        fast: bool = False,
+        profile: AgentProfile | None = None,
+        readonly: bool = False,
+        resume: str | None = None,
+        timeout: float | None = None,
+    ) -> list[str]:
+        # `fast` has no agy equivalent and `resume` stays a fresh context.
+        # Never `--mode` (unavailable on the account) and never a permission
+        # bypass: the allow list in `--settings` is the whole grant.
+        model = (profile.model if profile is not None else None) or AGY_DEFAULT_MODEL
+        effort = (
+            profile.reasoning_effort if profile is not None else None
+        ) or AGY_DEFAULT_EFFORT
+        argv = [
+            self.agy_binary,
+            "-p",
+            prompt,
+            "--model",
+            model,
+            "--effort",
+            effort,
+            "--output-format",
+            "stream-json",
+            "--settings",
+            json.dumps(self.settings, separators=(",", ":")),
+        ]
+        if timeout is not None and timeout > 0:
+            # agy rejects a bare number; grind's watchdog stays the authority.
+            argv.extend(["--print-timeout", f"{int(math.ceil(timeout))}s"])
+        return argv
+
+    def run(
+        self,
+        prompt: str,
+        *,
+        repo: Path,
+        log_path: Path,
+        fast: bool = False,
+        profile: AgentProfile | None = None,
+        timeout: float | None = None,
+        readonly: bool = False,
+        resume: str | None = None,
+        reap_when: Callable[[], bool] | None = None,
+        reap_poll: float = 2.0,
+        on_poll: Callable[[], None] | None = None,
+    ) -> int:
+        """Spawn agy, tee output to log_path, and fail a soft-denied launch."""
+        if readonly:
+            raise ReadOnlyExecutionBlocked(_AGY_READONLY_REFUSAL)
+        argv = self.build_argv(
+            prompt, fast=fast, profile=profile, resume=resume, timeout=timeout
+        )
+        try:
+            start = log_path.stat().st_size
+        except OSError:
+            start = 0
+        rc = _spawn_logged(
+            argv,
+            repo=repo,
+            log_path=log_path,
+            extra_env=self.extra_env,
+            timeout=timeout,
+            reap_when=reap_when,
+            reap_poll=reap_poll,
+            on_poll=on_poll,
+        )
+        if rc != 0:
+            return rc
+        with open(log_path, "rb") as fh:
+            fh.seek(start)
+            written = fh.read().decode("utf-8", errors="replace")
+        denied = _agy_denied_action(written)
+        if denied is None:
+            return rc
+        with open(log_path, "a", encoding="utf-8") as fh:
+            if written and not written.endswith("\n"):
+                fh.write("\n")
+            fh.write(AGY_DENIAL_MARKER.format(**denied) + "\n")
+        return 1
+
+    def _readonly_argv(self, argv: list[str], repo: Path) -> list[str]:
+        """agy has no read-only posture Ortus has proven; refuse it."""
+        raise ReadOnlyExecutionBlocked(_AGY_READONLY_REFUSAL)
+
+    def preflight_readonly(self, repo: Path, *, timeout: float = 60.0) -> None:
+        """Refuse up front so a read-only phase never dispatches on agy."""
+        raise ReadOnlyExecutionBlocked(_AGY_READONLY_REFUSAL)
 
 
 #: The environment variable opencode parses as a JSON object and merges over
@@ -598,7 +765,7 @@ def resolve_backend(
 
 def make_runner(
     backend: Backend, *, repo: Path | None = None
-) -> ClaudeRunner | GrokRunner | OpenCodeRunner:
+) -> ClaudeRunner | GrokRunner | OpenCodeRunner | AgyRunner:
     """Construct the runner for ``backend``.
 
     ``repo`` matters only to ``local`` and ``opencode``, whose served model
@@ -616,9 +783,7 @@ def make_runner(
     if backend == "grok":
         return GrokRunner()
     if backend == "agy":
-        # Never fall through to ClaudeRunner: an agy route would otherwise
-        # launch `claude` under an agy profile.
-        raise BackendError("the agy runner is not built yet")
+        return AgyRunner()
     if backend in LOCAL_TABLE_BACKENDS:
         try:
             local = load_local_config(load_config(repo=repo))
@@ -640,7 +805,7 @@ def compose_worker_prompt(backend: Backend, task: str) -> str:
     runs to completion. Codex takes the plain prompt because a literal
     ``/goal`` would reach the model verbatim.
     """
-    if backend == "claude":
+    if backend in ("claude", "agy"):
         return f"/goal {task}"
     if backend == "grok":
         return wrap_grok_prompt(task)

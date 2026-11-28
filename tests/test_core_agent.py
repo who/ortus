@@ -569,6 +569,9 @@ def test_agy_unknown_backend_message_lists_agy(tmp_path: Path) -> None:
         resolve_backend("nope", repo=tmp_path, home=tmp_path / "home")
 
 
-def test_make_runner_agy_refuses_rather_than_falling_back_to_claude() -> None:
-    with pytest.raises(BackendError, match="agy runner is not built yet"):
-        make_runner("agy")
+def test_make_runner_agy_never_falls_back_to_claude() -> None:
+    from ortus.core.agent import AgyRunner
+
+    runner = make_runner("agy")
+    assert isinstance(runner, AgyRunner)
+    assert not isinstance(runner, ClaudeRunner)
