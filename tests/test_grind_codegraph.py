@@ -17,6 +17,8 @@ from ortus.cli import app
 from ortus.commands import grind as grind_mod
 from ortus.core.agent import CodexRunner
 from ortus.core.codegraph import (
+    AGY_CODEGRAPH_REFUSAL,
+    CodeGraphAdapter,
     CodeGraphMode,
     CodeGraphProbe,
     CodeGraphUnavailable,
@@ -250,3 +252,64 @@ def test_silent_transcript_still_fails_required_handshake(tmp_path: Path) -> Non
     )
     with pytest.raises(CodeGraphUnavailable, match="capability"):
         require_handshake(summary)
+
+
+def _indexed_repo_with_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Index and CLI both present, so only the agy branch can refuse."""
+    from ortus.core import codegraph as codegraph_mod
+
+    repo = tmp_path / "agy-indexed"
+    (repo / ".codegraph").mkdir(parents=True)
+    monkeypatch.setattr(codegraph_mod, "_codegraph_binary", lambda: "/usr/bin/codegraph")
+    return repo
+
+
+class _NoMcpAdapter(CodeGraphAdapter):
+    def mcp_tools_call(self, *args: object, **kwargs: object) -> object:
+        raise AssertionError("the agy branch must refuse before any MCP call")
+
+
+def test_agy_required_codegraph_refuses_with_the_plain_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _indexed_repo_with_cli(tmp_path, monkeypatch)
+    with pytest.raises(CodeGraphUnavailable) as caught:
+        _NoMcpAdapter().probe(repo, CodeGraphMode.REQUIRED, backend="agy")
+    assert AGY_CODEGRAPH_REFUSAL in str(caught.value)
+    assert AGY_CODEGRAPH_REFUSAL == (
+        "CodeGraph is not wired for the agy backend yet; "
+        'set codegraph = "auto" or "off" in .ortusrc'
+    )
+
+
+def test_agy_auto_codegraph_proceeds_without_codegraph(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _indexed_repo_with_cli(tmp_path, monkeypatch)
+    probe = _NoMcpAdapter().probe(repo, CodeGraphMode.AUTO, backend="agy")
+    assert probe.available is False
+    assert probe.reason == AGY_CODEGRAPH_REFUSAL
+    assert probe.capability is None
+
+
+def test_agy_off_codegraph_short_circuits_before_the_agy_branch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _indexed_repo_with_cli(tmp_path, monkeypatch)
+    probe = _NoMcpAdapter().probe(repo, CodeGraphMode.OFF, backend="agy")
+    assert probe.reason == "disabled by policy"
+
+
+def test_agy_required_grind_stops_before_any_claim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _indexed_repo_with_cli(tmp_path, monkeypatch)
+    (repo / ".beads").mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "fake-home"))
+    monkeypatch.setattr(grind_mod, "_make_codegraph", lambda: _NoMcpAdapter())
+    result = runner.invoke(
+        app, ["grind", str(repo), "--backend", "agy", "--codegraph", "required", "--dry-run"]
+    )
+    assert result.exit_code == 1, result.stdout + result.stderr
+    compact = "".join((result.stdout + result.stderr).split())
+    assert "CodeGraphisnotwiredfortheagybackendyet" in compact

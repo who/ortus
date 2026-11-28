@@ -1100,6 +1100,10 @@ _RESULT_GRACE_S = 5.0
 #: How often the grace re-reads the log while it waits.
 _RESULT_POLL_S = 0.5
 
+#: Backends whose worker is held open by a goal loop after it meets the done
+#: bar, so the harness reaps it. Codex and opencode end their own turn loops.
+_REAPED_BACKENDS: tuple[str, ...] = ("claude", "grok", "agy")
+
 
 def _reap_reason(
     bd: BdClient,
@@ -1483,6 +1487,10 @@ def _scan_for_result(log_path: Path, offset: int) -> tuple[int, bool]:
     """Read the log from `offset`; report where reading stopped and whether a
     stream-ending `result` event was among the whole lines it found.
 
+    Claude and Grok tag the event `{"type": "result"}`; agy's stream-json
+    tags it `{"event": "result"}`. Either ends the wait, whatever its status:
+    the done bar, not the result, judges the bead.
+
     Only complete lines are parsed: the worker is still writing, so the last
     line can be half a JSON object, and the offset returned stops short of it
     for the next read to pick up.
@@ -1502,7 +1510,9 @@ def _scan_for_result(log_path: Path, offset: int) -> tuple[int, bool]:
             event = json.loads(raw)
         except (ValueError, TypeError):
             continue
-        if isinstance(event, dict) and event.get("type") == "result":
+        if isinstance(event, dict) and (
+            event.get("type") == "result" or event.get("event") == "result"
+        ):
             return offset + cut, True
     return offset + cut, False
 
@@ -2583,7 +2593,7 @@ def grind(
                     reap_reasons: list[str] = []
                     flagged_at_start: frozenset[str] | None = None
                     human_open_at_start: frozenset[str] | None = None
-                    if resolved_backend in ("claude", "grok"):
+                    if resolved_backend in _REAPED_BACKENDS:
                         # Three baselines, one tracker state: what is closed,
                         # which claims were already flagged, and which open
                         # issues are the operator's, all as they stand the

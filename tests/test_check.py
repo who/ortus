@@ -2112,3 +2112,36 @@ def test_check_agy_rows_skip_when_binary_missing(
     rows = {r.name: r for r in check_mod._run_all(repo, "agy")}
     assert rows["agy"].message == "agy not on PATH"
     assert rows[check_mod.AGY_MODEL_ROW].message == "skipped: agy not on PATH"
+
+
+def test_check_agy_codegraph_required_fails_with_the_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """agy has no CodeGraph registration, so `required` fails plainly."""
+    from ortus.core.codegraph import AGY_CODEGRAPH_REFUSAL
+
+    repo = _healthy_agy_repo(tmp_path)
+    (repo / ".ortusrc").write_text('backend = "agy"\ncodegraph = "required"\n')
+    _all_binaries_present(monkeypatch)
+    _fake_sandbox_ok(monkeypatch)
+    result = check_mod.check_codegraph(repo, "agy")
+    assert not result.ok
+    assert "CLI=ok" in result.message
+    assert "index=present" in result.message
+    assert AGY_CODEGRAPH_REFUSAL in result.message
+    assert "codegraph server registered" not in result.message
+
+
+def test_check_agy_codegraph_auto_reports_the_refusal_without_failing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ortus.core.codegraph import AGY_CODEGRAPH_REFUSAL
+
+    repo = _healthy_agy_repo(tmp_path)
+    (repo / ".ortusrc").write_text('backend = "agy"\ncodegraph = "auto"\n')
+    _all_binaries_present(monkeypatch)
+    _fake_sandbox_ok(monkeypatch)
+    result = check_mod.check_codegraph(repo, "agy")
+    assert result.ok, result.message
+    assert "auto fallback" in result.message
+    assert AGY_CODEGRAPH_REFUSAL in result.message

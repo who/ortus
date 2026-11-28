@@ -24,6 +24,12 @@ from ortus.core.local_backend import LOCAL_TABLE_BACKENDS, OPENCODE_CONFIG_FILE
 MCP_ORIENT_QUERY = "orient to this repository"
 MCP_RPC_TIMEOUT = 20.0
 
+#: Why a CodeGraph policy of `required` cannot be met on the agy backend.
+AGY_CODEGRAPH_REFUSAL = (
+    "CodeGraph is not wired for the agy backend yet; "
+    'set codegraph = "auto" or "off" in .ortusrc'
+)
+
 
 SCHEMA_VERSION = 1
 MAX_EVENTS = 50
@@ -206,6 +212,13 @@ class CodeGraphAdapter:
             capability = None
             registration = opencode_mcp_registration_gap(repo)
             available = index and cli and registration is None
+        elif backend == "agy":
+            # No CodeGraph MCP registration is wired for agy yet, so a worker
+            # would hold no CodeGraph tool. Unavailable before any claim:
+            # `required` refuses with the reason, `auto` runs without it.
+            capability = None
+            registration = AGY_CODEGRAPH_REFUSAL
+            available = False
         elif backend == "grok":
             # File-backed project registration in `.grok/config.toml`; the
             # runner grows no `-c` overrides.

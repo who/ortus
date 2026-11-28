@@ -49,7 +49,7 @@ from ortus.core.agy_backend import (
     probe_agy_signed_in,
 )
 from ortus.core.claude import ClaudeRunner, ReadOnlyExecutionBlocked
-from ortus.core.codegraph import CodeGraphMode
+from ortus.core.codegraph import AGY_CODEGRAPH_REFUSAL, CodeGraphMode
 from ortus.core.config import (
     DEFAULT_CODEGRAPH_MODE,
     DEFAULT_VERIFICATION_MODE,
@@ -1152,6 +1152,9 @@ def check_codegraph(repo: Path, backend: str = "claude") -> CheckResult:
     if backend == "codex":
         registered = cli.ok and index
         registration = "injected per child by ortus" if registered else "needs CLI + index"
+    elif backend == "agy":
+        registered = False
+        registration = f"not registered — {AGY_CODEGRAPH_REFUSAL}"
     elif backend == "grok":
         registered = _grok_mcp_registered(repo)
         registration = (
@@ -1179,6 +1182,10 @@ def check_codegraph(repo: Path, backend: str = "claude") -> CheckResult:
         missing.append(f"CLI: {cli.message} — {CODEGRAPH_INSTALL_HINT}")
     if not index:
         missing.append(f"index .codegraph/ missing — {CODEGRAPH_INDEX_HINT}")
+    if backend == "agy":
+        # Unlike an unread Claude scope, agy has no registration to find: the
+        # worker would hold no CodeGraph tool, so `required` fails plainly.
+        missing.append(AGY_CODEGRAPH_REFUSAL)
 
     detail = (
         f"mode={mode.value}; CLI={'ok' if cli.ok else 'missing'}; "

@@ -586,3 +586,77 @@ def test_misclaim_is_handed_back_after_the_reap(
     assert any("handed back after window 1" in body for body in bodies), bodies
     # The head grind predicted was never touched.
     assert _bd_show(repo, head_id)["status"] == "open"
+
+
+# --- agy joins the reap group ----------------------------------------------
+
+
+def test_agy_joins_the_reap_group_beside_claude_and_grok() -> None:
+    """agy's `/goal` loop holds its worker open like Claude's and Grok's;
+    Codex and opencode end their own turn loops and stay outside."""
+    assert set(grind_mod._REAPED_BACKENDS) == {"claude", "grok", "agy"}
+    assert "codex" not in grind_mod._REAPED_BACKENDS
+    assert "opencode" not in grind_mod._REAPED_BACKENDS
+
+
+def test_agy_window_reaps_once_the_done_bar_is_met() -> None:
+    """The reason the agy spawn's reap_when polls is the shared done bar."""
+    assert "agy" in grind_mod._REAPED_BACKENDS
+    bd = _FakeBd({}, closed=6)
+    assert _reason(bd) == "done bar met (closed 5->6, in sync)"
+
+
+@pytest.mark.integration
+def test_agy_implement_spawn_gets_reap_when(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The agy spawn carries the same reap callback as the claude spawn."""
+    repo, _issue_id = _seed_repo(tmp_path)
+    recorded = _RecordingRunner()
+    _stub_sandbox(monkeypatch)
+    _force_fake_home(monkeypatch, tmp_path)
+    monkeypatch.setattr(grind_mod, "_make_runner", lambda *a, **k: recorded)
+
+    result = runner.invoke(
+        app,
+        [
+            "grind", str(repo), "--backend", "agy", "--codegraph", "off",
+            "--iterations", "1", "--idle-sleep", "0",
+        ],
+    )
+    assert result.exit_code == 0, result.stdout + result.stderr
+    assert recorded.calls
+    reap_when = recorded.calls[0].get("reap_when")
+    assert callable(reap_when)
+    assert reap_when() is False
+
+
+def test_agy_result_line_ends_the_result_wait(tmp_path: Path) -> None:
+    """agy tags its stream-ending event `event`, not `type`; the wait sees it."""
+    log = tmp_path / "worker.log"
+    log.write_text('{"event":"message","text":"closing"}\n', "utf-8")
+    clock = iter([0.0, 0.1, 0.2, 0.3])
+
+    def _sleep(seconds: float) -> None:
+        del seconds
+        with open(log, "a", encoding="utf-8") as handle:
+            handle.write('{"event":"result","status":"SUCCESS","usage":{}}\n')
+
+    assert grind_mod._await_result_line(
+        log, start_offset=0, grace=5.0, poll=0.5,
+        clock=lambda: next(clock), sleep=_sleep,
+    )
+
+
+def test_agy_failed_result_still_ends_the_wait_and_half_lines_do_not(
+    tmp_path: Path,
+) -> None:
+    """A non-SUCCESS agy result ends the wait; a half-written one is not read."""
+    log = tmp_path / "worker.log"
+    log.write_text('{"event":"result","status":"ERR', "utf-8")
+    offset, found = grind_mod._scan_for_result(log, 0)
+    assert (offset, found) == (0, False)
+    with open(log, "a", encoding="utf-8") as handle:
+        handle.write('OR"}\n')
+    _offset, found = grind_mod._scan_for_result(log, 0)
+    assert found
