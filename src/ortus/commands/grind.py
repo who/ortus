@@ -133,6 +133,7 @@ from ortus.core.pin_skew import (
 )
 from ortus.core.worker_failure import (
     WindowFailure,
+    WorkerFailure,
     classify_worker_window,
     failure_log_line,
 )
@@ -1487,6 +1488,59 @@ def _escalate_wedged_claim(
         write_log(f"wedged claim: could not comment on {issue_id} ({exc})")
 
 
+def _escalate_invalid_args(
+    bd: BdClient,
+    issue_id: str,
+    failure: WindowFailure,
+    write_log: Callable[[str], None],
+    *,
+    log_context: str,
+) -> None:
+    """Hand a bead whose window was refused at launch to the human queue.
+
+    An `invalid_args` window means the backend rejected the argv Ortus built
+    or does not know the requested model. Nothing a worker does can change
+    that: the next window launches the same argv and fails the same way, so
+    one such failure ends the retries. The label keeps the bead out of every
+    later snapshot; the caller also drops it from this run's selection, so a
+    failed label write cannot turn into another doomed launch.
+    """
+
+    reason = failure.detail or "the backend rejected the worker launch"
+    write_log(
+        f"{log_context}: not retrying {issue_id}: its worker window failed "
+        f"with invalid_args ({reason}). Another window would launch the same "
+        "arguments and fail the same way, so it goes to the human queue"
+    )
+    output.warn(
+        f"{issue_id}: the backend refused the worker launch ({reason}); "
+        "not retrying, labeled human"
+    )
+    try:
+        bd.add_label(issue_id, "human")
+    except Exception as exc:
+        write_log(
+            f"invalid_args: could not label {issue_id} human ({exc}); "
+            "it is still skipped for the rest of this run"
+        )
+        output.warn(
+            f"could not label {issue_id} human ({exc}); "
+            "skipped for the rest of this run"
+        )
+    try:
+        bd.add_comment(
+            issue_id,
+            "worker launch refused: the backend rejected the arguments Ortus "
+            "built for this bead, or does not know the requested model "
+            f"({reason}). Grind will not retry it, because every new window "
+            "would fail the same way. Repair the model or argv in the backend "
+            "profile or .ortusrc, then run: bd label remove "
+            f"{issue_id} human.",
+        )
+    except Exception as exc:
+        write_log(f"invalid_args: could not comment on {issue_id} ({exc})")
+
+
 def _scan_for_result(log_path: Path, offset: int) -> tuple[int, bool]:
     """Read the log from `offset`; report where reading stopped and whether a
     stream-ending `result` event was among the whole lines it found.
@@ -2154,6 +2208,10 @@ def grind(
             # reach the threshold before the run ends; every escalation keeps
             # its own end-of-run hint.
             escalated_claims: list[tuple[str, int]] = []
+            # Beads whose window the backend refused at launch. The human
+            # label normally keeps them out of the queue; this set keeps them
+            # out of this run's selection even when that label write fails.
+            refused_launch_ids: set[str] = set()
             if resume_issue_id is not None:
                 resume_no_close_count = _no_close_window_count(bd, resume_issue_id)
                 if resume_no_close_count >= _WEDGED_WINDOW_THRESHOLD:
@@ -2299,7 +2357,14 @@ def grind(
                         ready = (
                             [bd.show(resume_issue_id)]
                             if resume_issue_id is not None
-                            else bd.list_ready(exclude_labels=EXCLUDED_LABELS)
+                            else [
+                                candidate
+                                for candidate in bd.list_ready(
+                                    exclude_labels=EXCLUDED_LABELS
+                                )
+                                if str(candidate.get("id") or "").strip()
+                                not in refused_launch_ids
+                            ]
                         )
                     except Exception as exc:  # bd hiccup: don't crash the loop
                         write_log(f"iter prep: bd ready failed ({exc}); idle-sleeping")
@@ -2894,7 +2959,34 @@ def grind(
                     else:
                         judged_status = "open"
                         judged_id = "issue"
-                if judged_status == "closed":
+                # A window the backend refused at launch cannot succeed on a
+                # retry, so its bead leaves the queue now instead of burning
+                # one window per iteration. A closed bead is a success
+                # however its window ended, and the legacy path's placeholder
+                # id names no bead to escalate.
+                refused_id = (
+                    judged_id
+                    if harness_select or judged_status == "in_progress"
+                    else None
+                )
+                if (
+                    window_failure is not None
+                    and window_failure.failure is WorkerFailure.INVALID_ARGS
+                    and judged_status != "closed"
+                    and refused_id
+                ):
+                    refused_launch_ids.add(refused_id)
+                    if resume_issue_id == refused_id:
+                        resume_issue_id = None
+                    resume_no_close_count = 0
+                    _escalate_invalid_args(
+                        bd,
+                        refused_id,
+                        window_failure,
+                        write_log,
+                        log_context=f"iter {iters_run}",
+                    )
+                elif judged_status == "closed":
                     tasks_completed += closed_delta
                     write_log(
                         f"iter {iters_run}: worker closed {judged_id} "

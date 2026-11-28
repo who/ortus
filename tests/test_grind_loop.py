@@ -536,3 +536,153 @@ def test_classify_honors_custom_integration_branch() -> None:
         _branch_state("main", stray=3, integration="release")
     )
     assert on_main.disposition is BranchDisposition.HALT
+
+
+# --- invalid_args windows are not retried (ortus-l63b) ----------------------
+
+
+class _RefusedLaunchRunner:
+    """A worker whose backend refuses the launch: usage-error exit, no claim.
+
+    Exit 2 is what an unknown model or a rejected argv returns, and it
+    classifies the window `invalid_args`. Ids in `succeed_for` are claimed
+    instead, standing in for a bead whose launch works.
+    """
+
+    extra_env: dict[str, str] = {}
+
+    def __init__(self, repo, succeed_for: frozenset[str] = frozenset()) -> None:
+        self.repo = repo
+        self.succeed_for = succeed_for
+        self.targets: list[str] = []
+
+    def run(self, prompt: str, **kwargs: object) -> int:
+        import subprocess
+
+        target = prompt.removeprefix("/goal work ")
+        self.targets.append(target)
+        if target not in self.succeed_for:
+            return 2
+        subprocess.run(
+            ["bd", "update", target, "--status=in_progress"],
+            cwd=self.repo,
+            check=True,
+            capture_output=True,
+        )
+        return 0
+
+
+def _grind_refused(
+    tmp_path, monkeypatch, *, beads: int = 1, iterations: int = 3, idle_sleep: int = 0
+):
+    """Drive grind over `beads` ready leaves, the first one's launch refused.
+
+    A nonzero `idle_sleep` keeps a no-change window from ending the run on its
+    own, with the sleep itself stubbed out so the test does not wait.
+    """
+
+    import shutil
+    from pathlib import Path
+
+    from typer.testing import CliRunner
+
+    from ortus.cli import app
+    from ortus.commands import grind as grind_mod
+    from tests import test_grind as tg
+
+    if shutil.which("bd") is None:
+        pytest.skip("bd not on PATH")
+    repo = tg._bd_repo(tmp_path, "refused")
+    ids = [
+        tg._create_ready_issue(repo, f"leaf {n}", priority=str(n + 1))
+        for n in range(beads)
+    ]
+    worker = _RefusedLaunchRunner(repo, succeed_for=frozenset(ids[1:]))
+    tg._fake_sandbox(monkeypatch)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "fake-home"))
+    monkeypatch.setattr(grind_mod, "_make_runner", lambda *a, **k: worker)
+    monkeypatch.setattr(grind_mod.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(
+        grind_mod,
+        "_compose_work_prompt",
+        lambda template, issue, *a, **k: f"/goal work {issue['id']}",
+    )
+    result = CliRunner().invoke(
+        app,
+        [
+            "grind",
+            str(repo),
+            "--iterations",
+            str(iterations),
+            "--idle-sleep",
+            str(idle_sleep),
+        ],
+    )
+    assert result.exit_code == 0, result.stdout + result.stderr
+    return repo, ids, worker, tg
+
+
+@pytest.mark.integration
+def test_invalid_args_stops_retry(tmp_path, monkeypatch) -> None:
+    """AC-1: one invalid_args window, and that bead gets no second launch."""
+
+    _repo, ids, worker, _tg = _grind_refused(
+        tmp_path, monkeypatch, iterations=4, idle_sleep=60
+    )
+    assert worker.targets == [ids[0]]
+
+
+@pytest.mark.integration
+def test_invalid_args_flags_human(tmp_path, monkeypatch) -> None:
+    """AC-2: the bead is labelled human and the comment says what to repair."""
+
+    repo, ids, _worker, tg = _grind_refused(tmp_path, monkeypatch)
+    shown = tg._issue(repo, ids[0])
+    assert "human" in (shown.get("labels") or [])
+    comments = tg._comments_blob(repo, ids[0])
+    assert "does not know the requested model" in comments
+    assert "Repair the model or argv" in comments
+    assert f"bd label remove {ids[0]} human" in comments
+
+
+@pytest.mark.integration
+def test_invalid_args_logs_plain_reason(tmp_path, monkeypatch) -> None:
+    """AC-3: the grind log says the bead will not be retried, and why."""
+
+    repo, ids, _worker, tg = _grind_refused(tmp_path, monkeypatch)
+    log_text = tg._grind_log(repo)
+    assert "worker failure class=invalid_args" in log_text
+    assert f"not retrying {ids[0]}: its worker window failed with invalid_args" in log_text
+    assert "would launch the same arguments and fail the same way" in log_text
+
+
+@pytest.mark.integration
+def test_invalid_args_continues_other_beads(tmp_path, monkeypatch) -> None:
+    """AC-4: a second ready bead is still worked after the first is escalated."""
+
+    repo, ids, worker, tg = _grind_refused(
+        tmp_path, monkeypatch, beads=2, iterations=2
+    )
+    assert worker.targets == [ids[0], ids[1]]
+    second = tg._issue(repo, ids[1])
+    assert second["status"] == "in_progress"
+    assert "human" not in (second.get("labels") or [])
+    assert "human" in (tg._issue(repo, ids[0]).get("labels") or [])
+
+
+@pytest.mark.integration
+def test_invalid_args_skips_bead_when_label_write_fails(tmp_path, monkeypatch) -> None:
+    """A failed label write still ends the retries for this run."""
+
+    from ortus.commands import grind as grind_mod
+
+    def boom(self, issue_id: str, label: str) -> None:
+        raise RuntimeError("label store offline")
+
+    monkeypatch.setattr(grind_mod.BdClient, "add_label", boom)
+    repo, ids, worker, tg = _grind_refused(
+        tmp_path, monkeypatch, iterations=3, idle_sleep=60
+    )
+    assert worker.targets == [ids[0]]
+    log_text = tg._grind_log(repo)
+    assert f"could not label {ids[0]} human" in log_text
