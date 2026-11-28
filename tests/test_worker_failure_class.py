@@ -325,6 +325,28 @@ def test_agy_unknown_model_is_invalid_args() -> None:
     assert classified.failure is WorkerFailure.INVALID_ARGS
 
 
+_AGY_INVALID_MODEL = (
+    'invalid model selection (--model "gemini-nope" --effort "high"): '
+    '--effort is not supported for model "gemini-nope"'
+)
+
+
+def test_agy_invalid_model_selection_is_invalid_args() -> None:
+    result_event = json.dumps(
+        {"type": "result", "status": "ERROR", "result": _AGY_INVALID_MODEL}
+    )
+    classified = _classify(f"{_AGY_INVALID_MODEL}\n{result_event}")
+    assert classified is not None
+    assert classified.failure is WorkerFailure.INVALID_ARGS
+    assert "does not know the requested model" in classified.detail
+
+
+def test_an_unrelated_invalid_line_is_not_an_invalid_model() -> None:
+    classified = _classify("AssertionError: invalid selection of fixtures")
+    assert classified is not None
+    assert classified.failure is WorkerFailure.ORTUS_HARNESS_BUG
+
+
 def test_agy_clean_exit_with_mode_warning_has_no_class() -> None:
     assert (
         _classify(

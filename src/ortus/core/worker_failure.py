@@ -104,7 +104,7 @@ SIGNALS: tuple[tuple[WorkerFailure, str, re.Pattern[str]], ...] = (
     _signal(WorkerFailure.ENVIRONMENT, "agy is not signed in", r"authentication required"),
     _signal(WorkerFailure.PERMISSION_DENIED, "agy auto-denied a tool permission", r"jetski: no output produced|ortus: agy auto-denied"),
     _signal(WorkerFailure.INVALID_ARGS, "the backend rejected the argv Ortus built", r"unrecognized arguments?|unknown (?:option|flag|argument)|no such option|unexpected argument|invalid value for"),
-    _signal(WorkerFailure.INVALID_ARGS, "the backend does not know the requested model", r"is not recognized as a known model"),
+    _signal(WorkerFailure.INVALID_ARGS, "the backend does not know the requested model", r"is not recognized as a known model|invalid model selection|--effort is not supported for model"),
     _signal(WorkerFailure.CLAIM_COLLISION, "the claim was already taken", r"already in_progress|already claimed|claim collision|assigned to (?:another|a different)"),
     _signal(WorkerFailure.PROVIDER_API, "provider rate limit", r"rate[ _-]?limit|too many requests|insufficient_quota|quota exceeded"),
     _signal(WorkerFailure.PROVIDER_API, "provider server error", r"overloaded_error|api_error|server_error|service[ _]unavailable|bad gateway|internal server error|upstream connect error"),
