@@ -872,3 +872,116 @@ def test_grace_ignores_a_result_line_from_an_earlier_window(tmp_path: Path) -> N
         clock=lambda: next(ticks),
         sleep=lambda _seconds: None,
     )
+
+
+def _agy_log(tmp_path: Path, stream: list[str]) -> Path:
+    return _write_log(
+        tmp_path / "logs" / "grind-20261128-120000.log",
+        [
+            "[2026-11-28 12:00:00] === ortus grind started (subprocess-per-task "
+            "shape; backend=agy; verification=full) ===",
+            "[2026-11-28 12:00:00] profile: agy/implement "
+            "(model=gemini-4-neon, effort=high)",
+            "[2026-11-28 12:00:01] iter 1: goal-prompt ready for ortus-agy1 (agy)",
+            "[2026-11-28 12:00:02] iter 1: spawning agy (single-issue worker)",
+            *stream,
+            "[2026-11-28 12:05:02] iter 1: worker closed ortus-agy1 "
+            "(tasks_completed=1)",
+        ],
+    )
+
+
+def test_agy_result_usage_fills_the_window_buckets(tmp_path: Path) -> None:
+    """AC-1: the PONG capture's result event becomes the window's buckets."""
+
+    run = parse_grind_log(_agy_log(tmp_path, _stream("agy-stream-events.jsonl")))
+
+    assert run.backend == "agy"
+    (session,) = run.sessions
+    assert session.issue_id == "ortus-agy1"
+    assert session.model == "gemini-4-neon"
+    assert session.session_id == "00000000-0000-0000-0000-000000000000"
+    usage = session.usage
+    assert usage.uncached_input_tokens == 11333
+    assert usage.output_tokens == 26
+    assert usage.reasoning_tokens == 23
+    assert usage.cached_input_tokens == 0
+    assert usage.cache_write_tokens is None
+    assert usage.input_tokens == 11333
+    assert session.turns == 1
+    assert session.partial_usage is False
+    assert session.incomplete is False
+    assert session.cost_source == COST_ESTIMATED
+    assert usage.cost_usd == pytest.approx((11333 * 3.0 + 26 * 15.0) / 1_000_000)
+
+
+def test_agy_tool_stream_reports_nonzero_tokens(tmp_path: Path) -> None:
+    """AC-1: a tool-using capture reads its cached input as well."""
+
+    run = parse_grind_log(_agy_log(tmp_path, _stream("agy-stream-tools.jsonl")))
+
+    (session,) = run.sessions
+    usage = session.usage
+    assert usage.uncached_input_tokens == 13176
+    assert usage.cached_input_tokens == 8740
+    assert usage.output_tokens == 294
+    assert usage.reasoning_tokens == 193
+    assert session.model == "gemini-4-neon"
+
+
+def test_agy_step_update_usage_contributes_nothing(tmp_path: Path) -> None:
+    """AC-1: per-step usage repeats the result total and is never summed."""
+
+    steps = [
+        line
+        for line in _stream("agy-stream-events.jsonl")
+        if '"event":"result"' not in line
+    ]
+    (session,) = parse_grind_log(_agy_log(tmp_path, steps)).sessions
+
+    assert session.usage.is_empty
+    assert session.usage.cost_usd is None
+
+
+def test_agy_result_without_usage_is_partial_and_failed_status_aborts(
+    tmp_path: Path,
+) -> None:
+    """AC-1: a non-SUCCESS result marks the window incomplete and unreported."""
+
+    result = json.dumps(
+        {
+            "event": "result",
+            "result": {
+                "conversation_id": "c-1",
+                "status": "ERROR",
+                "num_turns": 2,
+            },
+        }
+    )
+    (session,) = parse_grind_log(_agy_log(tmp_path, [result])).sessions
+
+    assert session.partial_usage is True
+    assert session.incomplete is True
+    assert session.turns == 2
+
+
+def test_agy_effort_suffixed_model_prices_as_gemini_4_neon() -> None:
+    assert model_price("gemini-4-neon-high") == model_price("gemini-4-neon")
+    assert model_price("gemini-4-neon") is not None
+
+
+def test_agy_cost_report_labels_dollars_as_list_price_not_billed(
+    tmp_path: Path,
+) -> None:
+    """AC-1: the printed basis says the agy estimate is not a bill."""
+
+    repo = _repo(tmp_path)
+    _agy_log(repo, _stream("agy-stream-events.jsonl"))
+
+    result = runner.invoke(app, ["cost", str(repo)])
+
+    assert result.exit_code == 0, result.output
+    assert (
+        f"estimated (price table {PRICE_TABLE_VERSION}; list price, not billed)"
+        in result.stdout
+    )

@@ -101,15 +101,25 @@ def _record(title: str, fields: list[tuple[str, str]]) -> None:
     typer.echo("")
 
 
-def _cost_basis(cost_source: str | None) -> str:
+#: Backends whose CLI bills nothing per token, so an estimate is list price.
+_UNBILLED_BACKENDS = frozenset({"agy"})
+
+
+def _cost_basis(cost_source: str | None, backends: tuple[str, ...] = ()) -> str:
     """How a row's dollars were arrived at, spelled out beside them.
 
     An estimate and a provider figure must never read alike: one is a bill and
     the other is this repository's price table applied to the tokens a reaped
-    window managed to report.
+    window managed to report. An agy window's estimate is further marked as
+    list price, because nothing bills those tokens at that rate.
     """
 
     if cost_source == COST_ESTIMATED:
+        if _UNBILLED_BACKENDS.intersection(backends):
+            return (
+                f"estimated (price table {PRICE_TABLE_VERSION}; "
+                "list price, not billed)"
+            )
         return f"estimated (price table {PRICE_TABLE_VERSION})"
     if cost_source == COST_PROVIDER:
         return "provider-reported"
@@ -117,7 +127,9 @@ def _cost_basis(cost_source: str | None) -> str:
 
 
 def _usage_fields(
-    usage: UsageBuckets, cost_source: str | None = None
+    usage: UsageBuckets,
+    cost_source: str | None = None,
+    backends: tuple[str, ...] = (),
 ) -> list[tuple[str, str]]:
     fields = [
         ("output", _tokens(usage.output_tokens)),
@@ -130,7 +142,7 @@ def _usage_fields(
             "cost",
             _UNSET
             if usage.cost_usd is None
-            else f"{_usd(usage.cost_usd)} ({_cost_basis(cost_source)})",
+            else f"{_usd(usage.cost_usd)} ({_cost_basis(cost_source, backends)})",
         )
     )
     return fields
@@ -147,7 +159,9 @@ def _print_beads(beads: tuple[BeadCost, ...]) -> None:
             ("model", _joined(bead.models)),
             ("effort", _joined(bead.efforts)),
         ]
-        fields.extend(_usage_fields(bead.usage, bead.cost_source))
+        fields.extend(
+            _usage_fields(bead.usage, bead.cost_source, tuple(bead.backends))
+        )
         fields.append(
             (
                 "run",
@@ -174,7 +188,9 @@ def _print_sessions(sessions: tuple[SessionCost, ...]) -> None:
             ("effort", session.effort or _UNSET),
             ("session", session.session_id or _UNSET),
         ]
-        fields.extend(_usage_fields(session.usage, session.cost_source))
+        fields.extend(
+            _usage_fields(session.usage, session.cost_source, (session.backend,))
+        )
         fields.append(
             (
                 "run",

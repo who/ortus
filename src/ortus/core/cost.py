@@ -228,7 +228,7 @@ COST_ESTIMATED = "estimated"
 #: The revision of the price table below. Prices change, and a dollar figure
 #: weighted by a table that has since moved must stay readable as such, so the
 #: version travels with the report rather than living only in this file.
-PRICE_TABLE_VERSION = "2026-10-31"
+PRICE_TABLE_VERSION = "2026-11-28"
 
 
 @dataclass(frozen=True)
@@ -261,6 +261,9 @@ PRICES: dict[str, ModelPrice] = {
     "claude-sonnet-4-6": ModelPrice(3.0, 3.75, 6.0, 0.3, 15.0),
     "claude-haiku-5-5": ModelPrice(0.10, 0.125, 0.20, 0.01, 0.50),
     "claude-haiku-4-5": ModelPrice(1.0, 1.25, 2.0, 0.1, 5.0),
+    # agy never reports a cache write, so both write buckets carry the input
+    # rate. The agy CLI bills nothing per token; this is list price only.
+    "gemini-4-neon": ModelPrice(3.0, 3.0, 3.0, 0.15, 15.0),
 }
 
 
@@ -611,16 +614,72 @@ def _grok_facts(obj: dict[str, Any]) -> EventFacts | None:
     )
 
 
+def _agy_facts(obj: dict[str, Any]) -> EventFacts | None:
+    """Decode one agy ``init`` or ``result`` event.
+
+    agy keys its events on ``event`` rather than ``type``. The ``init`` banner
+    names the conversation and the model serving it; the ``result`` event
+    carries the window's whole usage. In every captured stream
+    ``total_tokens`` is ``input_tokens + output_tokens`` with
+    ``cache_read_tokens`` outside it, so ``input_tokens`` is the uncached
+    bucket. ``thinking_tokens`` is reported as reasoning, a subset of output
+    that is never added to it. Per-step ``step_update`` usage repeats what the
+    result totals and contributes nothing.
+    """
+
+    kind = obj.get("event")
+    if kind == "init":
+        init = obj.get("init")
+        return EventFacts(
+            session_id=_as_text(obj.get("conversation_id")),
+            model=_as_text(init.get("model")) if isinstance(init, dict) else None,
+        )
+    if kind != "result":
+        return None
+    result = obj.get("result")
+    result = result if isinstance(result, dict) else {}
+    common: dict[str, Any] = {
+        "turns": _as_int(result.get("num_turns")),
+        "session_id": _as_text(result.get("conversation_id")),
+        "aborted": result.get("status") != "SUCCESS",
+        "window_total": True,
+    }
+    usage = result.get("usage")
+    if not isinstance(usage, dict):
+        return EventFacts(partial=True, **common)
+    output_tokens = _as_int(usage.get("output_tokens"))
+    uncached = _as_int(usage.get("input_tokens"))
+    cached = _as_int(usage.get("cache_read_tokens"))
+    return EventFacts(
+        usage=UsageBuckets(
+            output_tokens=output_tokens,
+            uncached_input_tokens=uncached,
+            cached_input_tokens=cached,
+            cache_write_tokens=None,
+            reasoning_tokens=_as_int(usage.get("thinking_tokens")),
+        ),
+        partial=any(value is None for value in (output_tokens, uncached, cached)),
+        **common,
+    )
+
+
 def event_facts(obj: Any) -> EventFacts | None:
     """Decode one worker-stream event, whichever backend wrote it.
 
-    The four decoders key off disjoint ``type`` values, so the first one to
+    The four ``type``-keyed decoders claim disjoint ``type`` values and the
+    agy decoder keys on ``event`` instead, so across all five the first one to
     claim an event owns it and order carries no meaning.
     """
 
     if not isinstance(obj, dict):
         return None
-    for decode in (_claude_facts, _codex_facts, _opencode_facts, _grok_facts):
+    for decode in (
+        _claude_facts,
+        _codex_facts,
+        _opencode_facts,
+        _grok_facts,
+        _agy_facts,
+    ):
         facts = decode(obj)
         if facts is not None:
             return facts
