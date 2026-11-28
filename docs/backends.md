@@ -1,6 +1,6 @@
 # Agent backends
 
-One Ortus, four agent CLIs. `ortus grind` is backend-neutral: it selects the
+One Ortus, five agent CLIs. `ortus grind` is backend-neutral: it selects the
 work, launches one fresh worker, and reads observable bd and git state. Which
 CLI that worker is, and what shape its prompt takes, is what this page settles.
 
@@ -18,7 +18,7 @@ flowchart TD
     rc -->|set| chosen
     rc -->|unset| default["claude"] --> chosen
     chosen["resolved backend"] --> shape{"worker shape"}
-    shape -->|claude, grok| goal["/goal session"]
+    shape -->|claude, grok, agy| goal["/goal session"]
     shape -->|codex, opencode| plain["plain single-issue prompt"]
     goal --> profile
     plain --> profile
@@ -27,13 +27,14 @@ flowchart TD
     sandbox -->|codex| bwrap["bwrap or Seatbelt, Codex's own sandbox bypassed"]
     sandbox -->|grok| native["--sandbox workspace"]
     sandbox -->|opencode| perms["per-launch tool permissions"]
+    sandbox -->|agy| allow["per-launch allow list"]
 ```
 
 `ortus init` defaults to `--backend all`, which is provisioning-only. It writes
 every backend's config directory and pins `backend = "claude"` in `.ortusrc`.
-Pass a concrete `ortus init . --backend codex`, `--backend grok`, or
-`--backend opencode --local-model <id>` to provision and pin that backend
-instead. The pinned value is always concrete, and `backend = "all"` is rejected
+Pass a concrete `ortus init . --backend codex`, `--backend grok`,
+`--backend agy`, or `--backend opencode --local-model <id>` to provision and
+pin that backend instead. The pinned value is always concrete, and `backend = "all"` is rejected
 at run time as an init provisioning option, not a run backend.
 
 `opencode` has no config directory of its own. Its provisioning is the `[local]`
@@ -60,8 +61,9 @@ never fail the check, because the exit code belongs to the run backend.
 
 ## Worker shape per backend
 
-Claude and Grok workers run a narrow `/goal` session (`claude -p '/goal …'` or
-`grok -p`; Grok is headless, not a TUI). The landed Q1 finding is EXPANDS, so
+Claude, Grok, and agy workers run a narrow `/goal` session
+(`claude -p '/goal …'`, `grok -p`, or `agy -p '/goal …'`; Grok and agy are
+headless, not TUIs). The landed Q1 finding is EXPANDS, so
 Ortus wraps the Grok task in `/goal` the same way as Claude. Codex and opencode
 workers run the same logical single-issue task as a **plain** prompt,
 `codex exec '…'` or `opencode run '…'`. Codex slash commands belong to its
@@ -84,7 +86,45 @@ checks need and verify read-only, Claude uses its generated sandbox policy,
 Grok uses its native `--sandbox workspace` and is not wrapped in bwrap, and
 opencode workers implement under opencode's headless auto-approval and verify
 under a per-launch permission denial that removes the edit, write, and bash
-tools.
+tools. agy workers have no Ortus sandbox wrapper; the per-launch allow list
+described under [agy](#agy-antigravity-cli) is the whole grant.
+
+## agy (Antigravity CLI)
+
+`agy` is opt-in and never the default: not in code, not from `ortus init`, and
+not in any `.ortusrc` Ortus writes. Select it with `--backend agy` or
+`backend = "agy"`. `ortus init . --backend agy` pins it without writing a
+settings directory, because agy reads `AGENTS.md`.
+
+The worker is one headless `/goal` session per bead, built as:
+
+```bash
+agy -p '/goal …' --model gemini-4-neon --effort high \
+  --output-format stream-json \
+  --settings '{"permissions":{"allow":["command(git)","command(bd)"]}}' \
+  --print-timeout <seconds>s
+```
+
+`--print-timeout` appears only when the launch has a timeout, and grind's own
+watchdog stays the authority. There is no `--mode` flag and no permission
+bypass. Headless agy cannot prompt, so a tool outside the allow list is
+soft-denied and agy still exits 0. Ortus reads back what the launch logged,
+appends a marker line, and returns a nonzero exit, so the window is filed under
+the `permission_denied` failure class rather than read as success.
+
+- **Defaults.** The model is `gemini-4-neon` and the effort is `high` when
+  `profiles.agy.<phase>` leaves them unset. Accepted efforts are `low`,
+  `medium`, `high`, and `xhigh`. `fast` has no agy equivalent, and resume
+  starts a fresh context.
+- **Read-only phases.** agy has no proven read-only posture, so a read-only
+  launch is refused: `ortus dream` does not run on agy. Run it on Claude.
+- **CodeGraph.** No CodeGraph MCP registration is wired for agy yet, so
+  `codegraph = "required"` refuses to launch on it. Set `codegraph = "auto"`
+  or `"off"` in `.ortusrc`.
+- **Preflight.** Grind runs `agy models` and checks that the pinned slug is
+  listed. `ortus check --backend agy` also makes one tiny signed-in call.
+- **Costs.** `ortus cost` prices agy tokens at list price. The agy CLI bills
+  nothing per token, so these figures are estimates, not charges.
 
 ## What every worker does
 

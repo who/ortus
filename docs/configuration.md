@@ -9,7 +9,7 @@ nothing behaves exactly like no file at all.
 ```toml
 prefix = "myproj"       # bd issue-id prefix
 project_type = "python" # python | typescript | go | rust | polyglot
-backend = "claude"      # claude | codex | grok | opencode (older name: local); always concrete, "all" is init-only and invalid here
+backend = "claude"      # claude | codex | grok | opencode (older name: local) | agy; always concrete, "all" is init-only and invalid here
 codegraph = "required"  # off | auto | required (default: required)
 codegraph_refresh_blocking = false
 verification = "full"   # full | prototype (default: full)
@@ -200,6 +200,13 @@ profile `model` overrides it for that phase only, and `reasoning_effort` is
 forwarded as `opencode run --variant`, a named variant of the model (`none`
 through `xhigh`, plus `high` and `max`) that is a no-op for a name the served
 model does not define.
+
+Under `agy`, `profiles.agy.<phase>` takes a `model` and a `reasoning_effort`
+of `low`, `medium`, `high`, or `xhigh`, forwarded as `agy --model` and
+`--effort`. When the profile leaves them unset, every agy launch pins
+`gemini-4-neon` at `high`. agy refuses `codegraph = "required"`, so a
+repository grinding on it sets `codegraph = "auto"` or `"off"`. See
+[agy](backends.md#agy-antigravity-cli).
 
 `ortus plan` accepts `--model` and `--reasoning-effort`; `ortus grind` accepts
 `--implement-model`, `--implement-reasoning-effort`, `--verify-model`, and

@@ -8,11 +8,11 @@ A `<repo>` argument defaults to `$PWD` with no walk-up.
 
 ### `ortus init <repo>`
 
-Bootstrap a fresh repo for Claude, Codex, Grok, or a local model. Writes
+Bootstrap a fresh repo for Claude, Codex, Grok, agy, or a local model. Writes
 `.beads/`, `.ortusrc`, `.gitignore`, the managed blocks in `AGENTS.md` and
 `CLAUDE.md`, and the provisioned backends' config directories.
 
-`--backend` (`all|claude|codex|grok|local|opencode`; the default `all` is
+`--backend` (`all|claude|codex|grok|local|opencode|agy`; the default `all` is
 provisioning-only and pins a concrete run backend), `--codegraph`, `--prefix`,
 `--project-type`, `--package-manager`, `--framework`, `--linter`,
 `--local-model`, `--local-base-url`, `--force`.
@@ -30,7 +30,8 @@ and is accepted only with `--stealth`. `--commit-issue-ref`
 Verify bd, the run backend, sandbox, backend config, and managed agent files.
 WARN rows cover provisioned siblings. In a stealth repository it adds rows
 for the exclude block, tracked Ortus paths, hooks, `no-git-ops`, and the Dolt
-remote. Strictly read-only. `--backend`.
+remote. Strictly read-only. `--backend`; `--backend agy` adds an `agy models`
+row and one tiny signed-in call.
 
 ### `ortus guard pre-push` / `ortus guard pre-commit`
 
@@ -74,7 +75,8 @@ Drive the bd queue via backend-neutral subprocess-per-task workers.
 `--worker-timeout`, `--integration-branch`, `--fast`, `--implement-model`,
 `--implement-reasoning-effort`, `--verify-model`, `--verify-reasoning-effort`,
 `--docker`, `--dry-run`, `--backend`, `--codegraph`,
-`--prototype`.
+`--prototype`. `--backend agy` opts into the [Antigravity CLI](backends.md#agy-antigravity-cli)
+worker, which needs `codegraph = "auto"` or `"off"`.
 
 ### `ortus unlock <repo>`
 
@@ -129,6 +131,7 @@ holds the lock. `--since`, `--logs`, `--beads`, `--reader-model`,
 `--orchestrator-reasoning-effort`, `--backend`, `--max-beads`,
 `--budget-tokens`, `--min-beads`, `--cut-bytes`, `--dry-run`, `--no-file`,
 `--reread`, `--json`. Defaults come from the `[dream]` table in `.ortusrc`.
+Dream's launches are read-only, so it refuses on `--backend agy`.
 `--dry-run` prints windows found, windows needing a reader, reused notes,
 skipped windows, prepared size, chunk count, the token estimate and both
 resolved profiles without calling a model. Exit 0 ok, 1 error, 2 refused

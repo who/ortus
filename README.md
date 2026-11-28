@@ -4,7 +4,7 @@
 
 *Ortus* (Latin: "rising, origin, birth"), the point from which something begins.
 
-Ortus autonomously closes a backlog of bd-tracked issues using Claude Code, Codex, Grok, or a model you serve yourself, one fresh subprocess per task. Inspired by the Ralph Loop concept: fresh window per task, drive the queue to zero, no context drift.
+Ortus autonomously closes a backlog of bd-tracked issues using Claude Code, Codex, Grok, Antigravity (`agy`), or a model you serve yourself, one fresh subprocess per task. Inspired by the Ralph Loop concept: fresh window per task, drive the queue to zero, no context drift.
 
 ## How it works
 
@@ -83,6 +83,7 @@ ortus grind . --prototype
 | **uv** | install + run ortus | [docs.astral.sh/uv](https://docs.astral.sh/uv/getting-started/installation/) |
 | **bd** (beads) v1.0.0+ | issue tracking (Dolt-backed) | `brew install beads` or [GH release](https://github.com/gastownhall/beads/releases) |
 | **claude**, **codex**, or **grok** | agent running inside `ortus grind`; Claude is the default | [Claude Code](https://github.com/anthropics/claude-code) / [Codex CLI](https://github.com/openai/codex) / Grok Build |
+| **agy** (opt-in) | headless Antigravity CLI worker pinned to `gemini-4-neon` at effort `high`; refuses read-only phases and `codegraph = "required"` | Antigravity CLI |
 | **opencode** (`local` is its older name) | any OpenAI-compatible server exposing /v1/models and /v1/chat/completions, driven through the opencode CLI | [opencode](https://opencode.ai) + [llama.cpp llama-server](https://github.com/ggml-org/llama.cpp) |
 | **jq** | bd JSON post-processing | `brew install jq` / `apt install jq` |
 | **bwrap** (Linux) or **sandbox-exec** (Mac) | OS-level sandbox for `ortus grind` | `apt install bubblewrap` / built into macOS |
@@ -105,7 +106,7 @@ Required: **[CodeGraph](https://github.com/colbymchenry/codegraph)**. `ortus ini
 | `ortus plan <repo> [<PRD>]` | Decompose a PRD into bd issues, or interview-then-PRD-then-decompose if no PRD path |
 | `ortus ingest <repo>` | File one readiness schema v1 issue from a packet directory or stdin JSON |
 | `ortus validate <repo> [<id>...]` | Report whether bd issues satisfy readiness schema v1 before grinding |
-| `ortus grind <repo>` | Drive the bd queue, one task per fresh Claude, Codex, Grok, or opencode subprocess |
+| `ortus grind <repo>` | Drive the bd queue, one task per fresh Claude, Codex, Grok, agy, or opencode subprocess |
 | `ortus tail <repo>` | Follow `logs/grind-*.log` with stream-json filtering |
 | `ortus dashboard <repo>` | Watch one grind run in a read-only live view |
 
@@ -125,7 +126,7 @@ An optional `<repo>/.ortusrc` (TOML) overrides `~/.ortusrc`. Every key has a wor
 ```toml
 prefix = "myproj"       # bd issue-id prefix
 project_type = "python" # python | typescript | go | rust | polyglot
-backend = "claude"      # claude | codex | grok | opencode (older name: local)
+backend = "claude"      # claude | codex | grok | opencode (older name: local) | agy
 codegraph = "required"  # off | auto | required
 verification = "full"   # full | prototype
 integration_branch = "main"

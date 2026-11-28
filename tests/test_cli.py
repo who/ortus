@@ -46,7 +46,7 @@ def test_top_level_help_is_backend_neutral() -> None:
     # rather than on the exact line breaks the terminal width produced.
     rendered = " ".join(result.stdout.split())
     assert "Claude Code workflows" not in rendered
-    for backend in ("Claude", "Codex", "Grok", "opencode"):
+    for backend in ("Claude", "Codex", "Grok", "Antigravity", "opencode"):
         assert backend in rendered
 
 
