@@ -126,3 +126,108 @@ def test_follow_renders_agy_log(tmp_path: Path) -> None:
     assert "PONG\n" in text
     assert "result SUCCESS 3.49s turns=1 in=11333 out=26 cache_read=0" in text
     assert '{"event"' not in text
+
+
+REAPED = FIXTURES / "agy-stream-reaped.jsonl"
+
+
+def _render_window(path: Path, *, palette=None) -> list[str]:
+    """Render a whole log through one window, the way `_follow` does."""
+    from ortus.commands.tail import _NO_COLOR_PALETTE, _AgyWindow
+
+    window = _AgyWindow()
+    out: list[str] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        rendered = _format_agy_line(
+            line,
+            show_tools=False,
+            palette=palette or _NO_COLOR_PALETTE,
+            window=window,
+        )
+        if rendered is not None:
+            out.append(rendered)
+    return out
+
+
+def test_reaped_after_done_window_is_not_rendered_as_error() -> None:
+    """AC-1: no `result ERROR`, and the interrupt notice is not failure-red."""
+    from ortus.commands.tail import _ANSI_PALETTE
+
+    plain = _render_window(REAPED)
+    assert not any("result ERROR" in line for line in plain)
+    coloured = _render_window(REAPED, palette=_ANSI_PALETTE)
+    (notice,) = [line for line in coloured if "error: interrupted" in line]
+    assert _ANSI_PALETTE.red not in notice
+    assert notice.startswith(_ANSI_PALETTE.dim)
+
+
+def test_reaped_after_done_window_uses_plain_success_wording() -> None:
+    """AC-2: the closing result names the reap after work landed, in green."""
+    from ortus.commands.tail import _ANSI_PALETTE
+
+    (result,) = [line for line in _render_window(REAPED) if line.startswith("result")]
+    assert result == (
+        "result reaped after work landed 288.40s turns=14 in=52110 out=3120 "
+        "cache_read=40960"
+    )
+    assert "ERROR" not in result and "interrupted" not in result
+    (coloured,) = [
+        line
+        for line in _render_window(REAPED, palette=_ANSI_PALETTE)
+        if "result reaped" in line
+    ]
+    assert _ANSI_PALETTE.green in coloured and _ANSI_PALETTE.red not in coloured
+
+
+def test_agy_error_result_without_done_bar_still_renders_error(tmp_path: Path) -> None:
+    """AC-6: a window with no done-bar marker keeps its ERROR result and notice."""
+    from ortus.commands.tail import _ANSI_PALETTE
+
+    log = tmp_path / "no-done-bar.log"
+    log.write_text(
+        "\n".join(
+            line
+            for line in REAPED.read_text(encoding="utf-8").splitlines()
+            if "done bar met" not in line
+        )
+        + "\n"
+    )
+    coloured = _render_window(log, palette=_ANSI_PALETTE)
+    (result,) = [line for line in coloured if "result ERROR" in line]
+    assert _ANSI_PALETTE.red in result
+    (notice,) = [line for line in coloured if "error: interrupted" in line]
+    assert _ANSI_PALETTE.red in notice
+
+
+def test_done_bar_state_resets_on_the_next_spawn(tmp_path: Path) -> None:
+    """A later window's genuine ERROR is not excused by the last window's reap."""
+    lines = REAPED.read_text(encoding="utf-8").splitlines()
+    tail = [
+        "[2026-11-28 12:06:00] iter 2: spawning agy (single-issue worker)",
+        '{"event":"result","result":{"status":"ERROR","num_turns":1}}',
+    ]
+    log = tmp_path / "two-windows.log"
+    log.write_text("\n".join(lines + tail) + "\n")
+    results = [line for line in _render_window(log) if line.startswith("result")]
+    assert results[0].startswith("result reaped after work landed")
+    assert results[1].startswith("result ERROR")
+
+
+def test_follow_honors_an_earlier_done_bar_line(tmp_path: Path) -> None:
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    (logs / "grind-agy.log").write_text(REAPED.read_text(encoding="utf-8"))
+    out = io.StringIO()
+    _follow(
+        logs,
+        raw=False,
+        show_tools=False,
+        show_system=False,
+        iterations=1,
+        out=out,
+        agy=True,
+        lines=0,
+    )
+    text = out.getvalue()
+    assert "result reaped after work landed" in text
+    assert "result ERROR" not in text

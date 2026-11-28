@@ -91,6 +91,9 @@ _READY = re.compile(
 _SPAWN = re.compile(r"^iter (?P<iter>\d+): spawning (?P<backend>[A-Za-z0-9_-]+) ")
 _CLOSED = re.compile(r"^iter (?P<iter>\d+): worker closed (?P<issue>\S+)")
 _TIMEOUT = re.compile(r"^iter (?P<iter>\d+): worker TIMEOUT after ")
+#: Grind met the done bar for the open window and is reaping its worker. Any
+#: non-SUCCESS result the worker flushes afterwards reports the kill.
+_DONE_BAR = re.compile(r"^iter (?P<iter>\d+): done bar met\b")
 
 #: The placeholder both the profile marker and the failure marker write for
 #: "no override; the CLI picks the model".
@@ -835,6 +838,10 @@ class _Window:
         self.partial_usage = False
         self.saw_usage = False
         self.failure_class: str | None = None
+        #: A result event reported a status other than SUCCESS.
+        self.aborted = False
+        #: Grind reaped this window because its bead closed and pushed.
+        self.reaped_after_done = False
 
     def absorb(self, facts: EventFacts) -> None:
         if facts.message_id is not None:
@@ -877,7 +884,7 @@ class _Window:
         if facts.model:
             self.model = facts.model
         if facts.aborted:
-            self.incomplete = True
+            self.aborted = True
 
     def billed(self) -> tuple[UsageBuckets, str | None, bool]:
         """This window's buckets, where its dollars came from, and whether the
@@ -930,7 +937,10 @@ class _Window:
             errors=self.errors,
             wall_seconds=wall,
             closed=self.closed,
-            incomplete=self.incomplete,
+            # A late non-SUCCESS result after a done-bar reap is the kill
+            # speaking, not the window; whichever order the lines came in.
+            incomplete=self.incomplete
+            or (self.aborted and not self.reaped_after_done),
             partial_usage=partial_usage,
             failure_class=self.failure_class,
             cost_source=cost_source,
@@ -1036,6 +1046,9 @@ def parse_grind_log(path: Path) -> RunCost:
                 continue
             if _TIMEOUT.match(body) is not None and current is not None:
                 current.incomplete = True
+                continue
+            if _DONE_BAR.match(body) is not None and current is not None:
+                current.reaped_after_done = True
             continue
 
         try:

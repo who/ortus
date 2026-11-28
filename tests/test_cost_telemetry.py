@@ -27,6 +27,7 @@ from ortus.core.cost import (
     model_price,
     parse_grind_log,
     parse_tree,
+    rollup_beads,
 )
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -985,3 +986,40 @@ def test_agy_cost_report_labels_dollars_as_list_price_not_billed(
         f"estimated (price table {PRICE_TABLE_VERSION}; list price, not billed)"
         in result.stdout
     )
+
+
+def _agy_reaped_log(repo: Path) -> Path:
+    return _write_log(
+        repo / "logs" / "grind-20261128-120000.log",
+        _stream("agy-stream-reaped.jsonl"),
+    )
+
+
+def test_agy_reaped_after_done_window_is_not_incomplete(tmp_path: Path) -> None:
+    """AC-3: the late ERROR result after a done-bar reap is not a failed window."""
+
+    (session,) = parse_grind_log(_agy_reaped_log(tmp_path)).sessions
+
+    assert session.issue_id == "ortus-agy1"
+    assert session.closed is True
+    assert session.incomplete is False
+    assert session.turns == 14
+    assert session.usage.uncached_input_tokens == 52110
+    assert session.usage.output_tokens == 3120
+    assert session.usage.cached_input_tokens == 40960
+    assert session.usage.reasoning_tokens == 870
+    (bead,) = rollup_beads(parse_grind_log(_agy_reaped_log(tmp_path)).sessions)
+    assert bead.incomplete is False
+
+
+def test_agy_reaped_after_done_cost_cli_omits_incomplete(tmp_path: Path) -> None:
+    """AC-4: neither the bead nor the session row says incomplete."""
+
+    repo = _repo(tmp_path)
+    _agy_reaped_log(repo)
+
+    for extra in ([], ["--sessions"]):
+        result = runner.invoke(app, ["cost", str(repo), *extra])
+        assert result.exit_code == 0, result.output
+        assert "closed" in result.stdout
+        assert "incomplete" not in result.stdout

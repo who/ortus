@@ -1035,12 +1035,51 @@ def _agy_tool_detail(step: dict) -> str:
     return " ".join(parts)
 
 
-def _render_agy_result(result: dict, palette: _Palette) -> str:
+#: A stamped grind line saying the running window met the done bar — either
+#: the result-line grace note or the reap itself. Both precede the late
+#: `result` and stderr notice a reaped agy worker flushes on its way out.
+_AGY_DONE_BAR_LINE = re.compile(
+    r"^\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\] iter \d+: done bar met\b"
+)
+#: A stamped spawn line: a new window opens and owes nothing to the last one.
+_AGY_SPAWN_LINE = re.compile(
+    r"^\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\] iter \d+: spawning "
+)
+#: What agy writes to stderr when the reap signal lands.
+_AGY_INTERRUPT_NOTICE = "error: interrupted"
+#: How the late result of a window reaped after the done bar reads instead of
+#: its own non-SUCCESS status: the bead closed and pushed before the kill.
+AGY_REAPED_OUTCOME = "reaped after work landed"
+
+
+@dataclass
+class _AgyWindow:
+    """What one log's agy stream has said about the window now open.
+
+    Lines render one at a time, so whether a late `result` is a failure or
+    the noise of a reap depends on a grind line seen earlier in the same log.
+    """
+
+    reaped_after_done: bool = False
+
+    def observe(self, line: str) -> None:
+        if _AGY_SPAWN_LINE.match(line):
+            self.reaped_after_done = False
+        elif _AGY_DONE_BAR_LINE.match(line):
+            self.reaped_after_done = True
+
+
+def _render_agy_result(
+    result: dict, palette: _Palette, *, reaped_after_done: bool = False
+) -> str:
     usage = result.get("usage")
     usage = usage if isinstance(usage, dict) else {}
     status = str(result.get("status") or "?")
     duration = result.get("duration_seconds")
-    pieces = ["result", status]
+    # A worker killed after its bead closed and pushed reports the kill, not
+    # the work; the done bar already judged the window a success.
+    reaped = reaped_after_done and status != "SUCCESS"
+    pieces = ["result", AGY_REAPED_OUTCOME if reaped else status]
     if isinstance(duration, (int, float)) and not isinstance(duration, bool):
         pieces.append(f"{duration:.2f}s")
     pieces.append(f"turns={result.get('num_turns', '-')}")
@@ -1050,7 +1089,7 @@ def _render_agy_result(result: dict, palette: _Palette) -> str:
     denied = result.get("denied_actions")
     if isinstance(denied, list) and denied:
         pieces.append(f"denied={len(denied)}")
-    ok = status == "SUCCESS" and not denied
+    ok = reaped or (status == "SUCCESS" and not denied)
     colour = palette.green if ok else palette.red
     return _wrap(" ".join(pieces), palette.bold, colour, reset=palette.reset)
 
@@ -1061,6 +1100,7 @@ def _render_agy_object(
     palette: _Palette,
     show_tools: bool,
     assistant_only: bool,
+    reaped_after_done: bool = False,
 ) -> str | None:
     """Render one agy `--output-format stream-json` event; None when filtered.
 
@@ -1081,7 +1121,9 @@ def _render_agy_object(
         )
 
     if event == "result":
-        return _render_agy_result(body, palette)
+        return _render_agy_result(
+            body, palette, reaped_after_done=reaped_after_done
+        )
 
     if event != "step_update":
         return None
@@ -1117,21 +1159,39 @@ def _format_agy_line(
     show_tools: bool,
     assistant_only: bool = False,
     palette: _Palette = _NO_COLOR_PALETTE,
+    window: _AgyWindow | None = None,
 ) -> str | None:
     """Render one agy stream-json line; None when filtered out.
 
     A line that is not an agy event (a stderr notice, an ortus marker, a
     half-written last line during follow) falls back to the plain renderer so
     it stays visible.
+
+    Pass one `window` per log so a late non-SUCCESS `result` and the
+    interrupt notice after a done-bar reap read as the reap they are rather
+    than as a failed window. Without one, every line stands alone.
     """
     line = line.rstrip("\n")
     if not line:
         return None
+    reaped = window is not None and window.reaped_after_done
     obj = _json_object(line) if line.startswith("{") else None
     if obj is None:
+        if window is not None:
+            window.observe(line)
+        if reaped and line.strip() == _AGY_INTERRUPT_NOTICE:
+            return _wrap(
+                f"  worker stopped after work landed ({line.strip()})",
+                palette.dim,
+                reset=palette.reset,
+            )
         return _render_plain(line, palette)
     rendered = _render_agy_object(
-        obj, palette=palette, show_tools=show_tools, assistant_only=assistant_only
+        obj,
+        palette=palette,
+        show_tools=show_tools,
+        assistant_only=assistant_only,
+        reaped_after_done=reaped,
     )
     if rendered is None:
         return _render_plain(line, palette)
@@ -1153,6 +1213,7 @@ def _format_line(
     palette: _Palette = _NO_COLOR_PALETTE,
     grok: _GrokCoalesce | None = None,
     agy: bool = False,
+    agy_window: _AgyWindow | None = None,
 ) -> str | None:
     """Render one stream-json line; returns None when filtered out.
 
@@ -1172,6 +1233,7 @@ def _format_line(
             show_tools=show_tools,
             assistant_only=assistant_only,
             palette=palette,
+            window=agy_window,
         )
     line = line.rstrip("\n")
     if not line:
@@ -1221,6 +1283,7 @@ class _LogStream:
     #: no longer applies; everything after this point is live follow output.
     attached: bool = False
     grok: _GrokCoalesce = field(default_factory=_GrokCoalesce)
+    agy_window: _AgyWindow = field(default_factory=_AgyWindow)
 
 
 def _json_object(line: str) -> dict | None:
@@ -1473,6 +1536,7 @@ def _follow(
                             palette=palette,
                             grok=stream.grok,
                             agy=agy,
+                            agy_window=stream.agy_window,
                         )
                     if rendered is not None:
                         out.write(rendered + "\n")
