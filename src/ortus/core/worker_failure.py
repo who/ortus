@@ -37,6 +37,7 @@ class WorkerFailure(str, Enum):
 
     INVALID_ARGS = "invalid_args"
     ENVIRONMENT = "environment"
+    PERMISSION_DENIED = "permission_denied"
     PROVIDER_API = "provider_api"
     TIMEOUT = "timeout"
     USER_ABORT = "user_abort"
@@ -61,13 +62,17 @@ MAX_DETAIL_CHARS = 160
 # entirely — the harness killed the process, or the operator did — so nothing
 # a dying stream happens to echo can outrank them. Launch-level faults come
 # next because they explain whatever the stream logged afterwards: a worker
-# whose spawns are refused will also fail to reach a provider. Queue state
+# whose spawns are refused will also fail to reach a provider. A tool call
+# the backend's own permission policy auto-denied comes right after them: the
+# machine was fine, but the worker could not act, which explains a window
+# that then stalled or exited without closing its claim. Queue state
 # follows, and provider noise sits last: it is the most commonly echoed
 # signal and the least specific about whose fault the window was.
 PRECEDENCE: tuple[WorkerFailure, ...] = (
     WorkerFailure.TIMEOUT,
     WorkerFailure.USER_ABORT,
     WorkerFailure.ENVIRONMENT,
+    WorkerFailure.PERMISSION_DENIED,
     WorkerFailure.INVALID_ARGS,
     WorkerFailure.CLAIM_COLLISION,
     WorkerFailure.PROVIDER_API,
@@ -96,7 +101,10 @@ SIGNALS: tuple[tuple[WorkerFailure, str, re.Pattern[str]], ...] = (
     _signal(WorkerFailure.ENVIRONMENT, "host unreachable from this machine", r"\bECONNREFUSED\b|network is unreachable"),
     _signal(WorkerFailure.ENVIRONMENT, "no room left on the device", r"\bENOSPC\b|no space left on device"),
     _signal(WorkerFailure.ENVIRONMENT, "provider credential missing or rejected", r"authentication_error|invalid[_ ]api[_ ]key|\b401 unauthorized\b"),
+    _signal(WorkerFailure.ENVIRONMENT, "agy is not signed in", r"authentication required"),
+    _signal(WorkerFailure.PERMISSION_DENIED, "agy auto-denied a tool permission", r"jetski: no output produced|ortus: agy auto-denied"),
     _signal(WorkerFailure.INVALID_ARGS, "the backend rejected the argv Ortus built", r"unrecognized arguments?|unknown (?:option|flag|argument)|no such option|unexpected argument|invalid value for"),
+    _signal(WorkerFailure.INVALID_ARGS, "the backend does not know the requested model", r"is not recognized as a known model"),
     _signal(WorkerFailure.CLAIM_COLLISION, "the claim was already taken", r"already in_progress|already claimed|claim collision|assigned to (?:another|a different)"),
     _signal(WorkerFailure.PROVIDER_API, "provider rate limit", r"rate[ _-]?limit|too many requests|insufficient_quota|quota exceeded"),
     _signal(WorkerFailure.PROVIDER_API, "provider server error", r"overloaded_error|api_error|server_error|service[ _]unavailable|bad gateway|internal server error|upstream connect error"),

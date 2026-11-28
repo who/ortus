@@ -55,6 +55,7 @@ def test_enum_is_the_closed_failure_set() -> None:
     assert {failure.value for failure in WorkerFailure} == {
         "invalid_args",
         "environment",
+        "permission_denied",
         "provider_api",
         "timeout",
         "user_abort",
@@ -295,3 +296,52 @@ def test_failure_rates_bucket_an_unknown_class_as_a_harness_bug(tmp_path: Path) 
     rates = failure_rates(run.sessions)
     assert rates[0].failures == 1
     assert rates[0].counts["ortus_harness_bug"] == 1
+
+
+# --- agy signals ----------------------------------------------------------
+
+
+def test_agy_jetski_auto_deny_notice_is_permission_denied() -> None:
+    classified = _classify("jetski: no output produced (tool call auto-denied)")
+    assert classified is not None
+    assert classified.failure is WorkerFailure.PERMISSION_DENIED
+
+
+def test_agy_runner_marker_is_permission_denied() -> None:
+    classified = _classify("ortus: agy auto-denied 1 tool permission: command(rm)")
+    assert classified is not None
+    assert classified.failure is WorkerFailure.PERMISSION_DENIED
+
+
+def test_agy_authentication_required_is_environment() -> None:
+    classified = _classify("Error: authentication required. Run `agy login`.")
+    assert classified is not None
+    assert classified.failure is WorkerFailure.ENVIRONMENT
+
+
+def test_agy_unknown_model_is_invalid_args() -> None:
+    classified = _classify('"gemini-9" is not recognized as a known model')
+    assert classified is not None
+    assert classified.failure is WorkerFailure.INVALID_ARGS
+
+
+def test_agy_clean_exit_with_mode_warning_has_no_class() -> None:
+    assert (
+        _classify(
+            "warning: --mode auto is not available; falling back\n"
+            "jetski: no output produced",
+            exit_code=0,
+        )
+        is None
+    )
+
+
+def test_agy_denial_beside_an_os_permission_error_is_environment() -> None:
+    """Precedence: a host-level `permission denied` outranks the agy denial."""
+
+    classified = _classify(
+        "jetski: no output produced\nbash: /etc/shadow: Permission denied"
+    )
+    assert classified is not None
+    assert classified.failure is WorkerFailure.ENVIRONMENT
+    assert WorkerFailure.PERMISSION_DENIED in classified.secondary
