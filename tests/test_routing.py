@@ -306,6 +306,7 @@ def test_route_enum_carries_agy():
 
 
 def test_agy_baseline_uses_the_generic_binary_check(monkeypatch):
+    monkeypatch.setattr(routing, "probe_agy_models", lambda *a, **kw: ())
     seen: list[str] = []
 
     def which(name, **kwargs):
@@ -318,4 +319,64 @@ def test_agy_baseline_uses_the_generic_binary_check(monkeypatch):
     assert seen == ["agy"]
     monkeypatch.setattr(routing.shutil, "which", lambda name, **kw: None)
     with pytest.raises(routing.RoutePreparationError, match="agy executable"):
+        routing.plan_routes(Config(), "agy")
+
+
+FAKE_AGY = Path(__file__).parent / "fixtures" / "bin" / "fake-agy.py"
+
+
+@pytest.fixture
+def fake_agy_on_path(monkeypatch):
+    monkeypatch.delenv("FAKE_AGY_MODELS", raising=False)
+    monkeypatch.delenv("FAKE_AGY_MODELS_EXIT", raising=False)
+    monkeypatch.setattr(routing.shutil, "which", lambda name, **kw: str(FAKE_AGY))
+
+
+def test_agy_route_with_listed_pinned_model_prepares(
+    setup_routes, tmp_path, fake_agy_on_path
+):
+    _, _, adapter = setup_routes
+    config = Config()
+    plan = routing.plan_routes(config, "agy")
+    bundle = prepare(config, adapter, tmp_path, plan, WorkerRoute.AGY)
+    assert bundle.implement_profile.model == "gemini-4-neon"
+
+
+def test_agy_route_refuses_unlisted_model_before_any_claim(
+    setup_routes, tmp_path, monkeypatch, fake_agy_on_path
+):
+    _, _, adapter = setup_routes
+    config = Config()
+    plan = routing.plan_routes(config, "agy")
+    monkeypatch.setenv("FAKE_AGY_MODELS", "gemini-3-flash-low")
+    factory = Mock(wraps=routing.make_runner)
+    monkeypatch.setattr(routing, "make_runner", factory)
+    with pytest.raises(routing.RoutePreparationError) as raised:
+        prepare(config, adapter, tmp_path, plan, WorkerRoute.AGY)
+    message = str(raised.value)
+    assert "gemini-4-neon-high" in message
+    assert "gemini-3-flash-low" in message
+    assert "Google AI Pro or Ultra" in message
+    factory.assert_not_called()
+    adapter.probe.assert_not_called()
+    with pytest.raises(routing.RoutePreparationError, match="Google AI Pro"):
+        routing.plan_routes(config, "agy")
+
+
+def test_agy_route_checks_the_overridden_effort_slug(
+    setup_routes, tmp_path, monkeypatch, fake_agy_on_path
+):
+    monkeypatch.setenv("FAKE_AGY_MODELS", "gemini-4-neon-high")
+    overrides = routing.RouteOverrides(implement_reasoning_effort="xhigh")
+    with pytest.raises(routing.RoutePreparationError, match="gemini-4-neon-xhigh"):
+        routing.plan_routes(Config(), "agy", overrides=overrides)
+
+
+def test_agy_route_failing_models_command_says_sign_in(
+    setup_routes, monkeypatch, fake_agy_on_path
+):
+    monkeypatch.setenv("FAKE_AGY_MODELS_EXIT", "3")
+    with pytest.raises(
+        routing.RoutePreparationError, match="run agy once in a terminal and sign in"
+    ):
         routing.plan_routes(Config(), "agy")

@@ -1,0 +1,112 @@
+"""Preflight probes for the agy (Antigravity CLI) worker backend.
+
+Two bounded subprocess calls, neither of which writes to disk: `agy models`
+proves the account can see the pinned model, and a one-line headless prompt
+proves the CLI is signed in. Route preparation runs only the first; the
+second spends a real call and is reserved for `ortus check --backend agy`.
+"""
+
+from __future__ import annotations
+
+import subprocess
+
+SIGN_IN_REMEDIATION = "run agy once in a terminal and sign in"
+PLAN_REMEDIATION = (
+    "the account may not be on Google AI Pro or Ultra; pick a listed model "
+    "with profiles.agy.<phase>.model"
+)
+
+
+class AgyPreflightError(RuntimeError):
+    """An agy preflight verdict: a stable kind, a message and a plain fix."""
+
+    def __init__(self, kind: str, message: str, remediation: str) -> None:
+        super().__init__(f"{message} — {remediation}")
+        self.kind = kind
+        self.message = message
+        self.remediation = remediation
+
+
+def pinned_model_slug(model: str, effort: str) -> str:
+    """The slug `agy models` lists for one model at one effort."""
+    return f"{model}-{effort}"
+
+
+def _run(argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        argv,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def probe_agy_models(
+    binary: str, model: str, effort: str, *, timeout: float = 20.0
+) -> tuple[str, ...]:
+    """The tokens `agy models` prints, once the pinned slug is among them.
+
+    Raises `models-failed` when the command cannot run, times out or exits
+    nonzero, and `model-missing` when it answers without the slug.
+    """
+    try:
+        proc = _run([binary, "models"], timeout)
+    except subprocess.TimeoutExpired:
+        raise AgyPreflightError(
+            "models-failed",
+            f"`agy models` timed out after {timeout:g}s",
+            SIGN_IN_REMEDIATION,
+        ) from None
+    except OSError as exc:
+        raise AgyPreflightError(
+            "models-failed", f"`agy models` failed to run: {exc}", SIGN_IN_REMEDIATION
+        ) from None
+    if proc.returncode != 0:
+        detail = " ".join((proc.stderr or proc.stdout or "").split())[:200]
+        raise AgyPreflightError(
+            "models-failed",
+            f"`agy models` exited {proc.returncode}"
+            + (f": {detail}" if detail else ""),
+            SIGN_IN_REMEDIATION,
+        )
+    listed = tuple((proc.stdout or "").split())
+    slug = pinned_model_slug(model, effort)
+    if slug not in listed:
+        raise AgyPreflightError(
+            "model-missing",
+            f"agy does not list model {slug!r}; listed: {', '.join(listed) or 'none'}",
+            PLAN_REMEDIATION,
+        )
+    return listed
+
+
+def probe_agy_signed_in(binary: str, model: str, *, timeout: float = 60.0) -> None:
+    """One tiny headless prompt; raises `signed-out` when agy cannot answer it."""
+    argv = [
+        binary,
+        "-p",
+        "Reply with exactly: PONG",
+        "--model",
+        model,
+        "--effort",
+        "low",
+        "--output-format",
+        "json",
+        "--print-timeout",
+        "60s",
+    ]
+    try:
+        proc = _run(argv, timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise AgyPreflightError(
+            "signed-out", f"agy sign-in probe failed: {exc}", SIGN_IN_REMEDIATION
+        ) from None
+    text = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+    if proc.returncode != 0 or "authentication required" in text.lower():
+        raise AgyPreflightError(
+            "signed-out",
+            f"agy is not signed in (exit {proc.returncode})",
+            SIGN_IN_REMEDIATION,
+        )

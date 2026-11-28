@@ -42,6 +42,12 @@ from ortus.core.agent_files import (
     read_block,
     render_block,
 )
+from ortus.core.agy_backend import (
+    AgyPreflightError,
+    pinned_model_slug,
+    probe_agy_models,
+    probe_agy_signed_in,
+)
 from ortus.core.claude import ClaudeRunner, ReadOnlyExecutionBlocked
 from ortus.core.codegraph import CodeGraphMode
 from ortus.core.config import (
@@ -72,7 +78,7 @@ from ortus.core.local_backend import (
     probe_models,
     resolve_opencode_binary,
 )
-from ortus.core.profiles import ProfileError
+from ortus.core.profiles import Phase, ProfileError
 from ortus.core.prompt_audit import MOVED_RULES, audit_note, unenforced_moved_rules
 from ortus.core.prompts import (
     PROMPT_REGISTRY,
@@ -146,6 +152,9 @@ def _binary_check(
 
 #: The settings row agy earns in place of a config-file check.
 AGY_SETTINGS_ROW = "agy project config"
+#: The rows `ortus check --backend agy` adds after its binary row.
+AGY_MODEL_ROW = "agy model"
+AGY_SIGNIN_ROW = "agy signed in"
 
 
 def check_bd() -> CheckResult:
@@ -778,6 +787,48 @@ def _opencode_endpoint_row(name: str, local: LocalConfig) -> CheckResult:
     except LocalServerError as exc:
         return CheckResult(name, False, _local_failure(exc))
     return CheckResult(name, True, f"reachable; model {local.model} served")
+
+
+def _agy_models_row(binary: str, model: str, effort: str) -> CheckResult:
+    """`agy models` lists the implement profile's pinned slug."""
+    try:
+        probe_agy_models(binary, model, effort)
+    except AgyPreflightError as exc:
+        return CheckResult(AGY_MODEL_ROW, False, str(exc))
+    return CheckResult(
+        AGY_MODEL_ROW, True, f"{pinned_model_slug(model, effort)} listed"
+    )
+
+
+def _agy_signin_row(binary: str, model: str) -> CheckResult:
+    """One tiny headless prompt answers, so the CLI is signed in."""
+    try:
+        probe_agy_signed_in(binary, model)
+    except AgyPreflightError as exc:
+        return CheckResult(AGY_SIGNIN_ROW, False, str(exc))
+    return CheckResult(AGY_SIGNIN_ROW, True, f"answered a one-line prompt on {model}")
+
+
+def check_agy_rows(repo: Path) -> list[CheckResult]:
+    """The model and signed-in rows; both skip when agy is missing."""
+    binary = shutil.which("agy")
+    if binary is None:
+        skipped = "skipped: agy not on PATH"
+        return [
+            CheckResult(AGY_MODEL_ROW, False, skipped),
+            CheckResult(AGY_SIGNIN_ROW, False, skipped),
+        ]
+    try:
+        profile = load_config(repo=repo).resolve_profile("agy", Phase.IMPLEMENT)
+    except ProfileError as exc:
+        skipped = "skipped: agy implement profile invalid"
+        return [
+            CheckResult(AGY_MODEL_ROW, False, str(exc)),
+            CheckResult(AGY_SIGNIN_ROW, False, skipped),
+        ]
+    model = profile.model or ""
+    effort = profile.reasoning_effort or ""
+    return [_agy_models_row(binary, model, effort), _agy_signin_row(binary, model)]
 
 
 def _opencode_mcp_row(
@@ -1456,6 +1507,8 @@ def _run_all(repo: Path, backend: str = "claude") -> list[CheckResult]:
     ]
     if backend == "opencode":
         repo_checks.append((check_opencode_rows, "opencode"))
+    if backend == "agy":
+        repo_checks.append((check_agy_rows, "agy model and sign-in"))
     if backend == "claude":
         repo_checks.append((check_hooks, "hooks"))
         # Claude-only: the Codex verifier is not wrapped, so it has no

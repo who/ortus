@@ -21,7 +21,11 @@ from enum import Enum
 from pathlib import Path
 from typing import Mapping, cast
 
-from ortus.core.agent import Backend, BackendError, compose_worker_prompt, make_runner
+from ortus.core.agent import (
+    AGY_DEFAULT_EFFORT, AGY_DEFAULT_MODEL, Backend, BackendError,
+    compose_worker_prompt, make_runner,
+)
+from ortus.core.agy_backend import AgyPreflightError, probe_agy_models
 from ortus.core.claude import ClaudeRunner
 from ortus.core.codegraph import (
     CodeGraphAdapter,
@@ -60,6 +64,15 @@ def _backend_binary(name: str, *, path: str | None) -> str | None:
 
 class RoutePreparationError(BackendError):
     """Stop before claiming or launching; the selected route cannot run."""
+
+
+def _probe_agy(binary: str, profile: AgentProfile) -> None:
+    """`agy models` must list the implement profile's pinned slug."""
+    probe_agy_models(
+        binary,
+        profile.model or AGY_DEFAULT_MODEL,
+        profile.reasoning_effort or AGY_DEFAULT_EFFORT,
+    )
 
 
 @dataclass(frozen=True)
@@ -145,13 +158,18 @@ def plan_routes(
     baseline = WorkerRoute(canonical)
     environment = os.environ if environ is None else environ
     try:
+        binary: str | None = None
         if baseline == WorkerRoute.OPENCODE:
             load_local_config(config)
             resolve_opencode_binary()
-        elif _backend_binary(baseline.value, path=environment.get("PATH")) is None:
+        elif (
+            binary := _backend_binary(baseline.value, path=environment.get("PATH"))
+        ) is None:
             raise ProfileError(f"{baseline.value} executable is not on PATH")
-        _profiles(config, baseline_backend, overrides)
-    except (ProfileError, OpenCodeBinaryError) as exc:
+        profiles = _profiles(config, baseline_backend, overrides)
+        if baseline == WorkerRoute.AGY and binary is not None:
+            _probe_agy(binary, profiles[0])
+    except (ProfileError, OpenCodeBinaryError, AgyPreflightError) as exc:
         raise RoutePreparationError(str(exc)) from exc
     return RoutePlan(baseline, (baseline,), overrides, baseline_backend)
 
@@ -212,6 +230,8 @@ def prepare_route(
                 f"{backend.value} executable is no longer on PATH"
             )
         profiles = _profiles(config, execution_backend, plan.overrides)
+        if backend == WorkerRoute.AGY:
+            _probe_agy(binary, profiles[0])
         if backend == WorkerRoute.CLAUDE:
             check_hooks_enabled(repo)
         probe = (adapter or CodeGraphAdapter()).probe(
@@ -232,7 +252,7 @@ def prepare_route(
         runner.extra_env.setdefault("BEADS_DIR", str((repo / ".beads").resolve()))
         return ExecutionBundle(backend, runner, *profiles, probe, execution_backend)
     except (BackendError, ProfileError, HookConflictError, CodeGraphUnavailable,
-            LocalServerError, OpenCodeBinaryError) as exc:
+            LocalServerError, OpenCodeBinaryError, AgyPreflightError) as exc:
         raise RoutePreparationError(
             f"cannot prepare {backend.value} route: {exc}"
         ) from exc

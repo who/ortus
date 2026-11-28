@@ -2030,3 +2030,85 @@ def test_check_agy_binary_missing_on_path(
     rows = {r.name: r for r in check_mod._run_all(repo, "agy")}
     assert not rows["agy"].ok
     assert rows["agy"].message == "agy not on PATH"
+
+
+def _agy_rows_with(monkeypatch: pytest.MonkeyPatch, answers: dict[str, tuple[int, str]]):
+    """Fake subprocess.run: agy `models` and `-p` answer from `answers`."""
+    base = _fake_bd_run(readiness_memory=True)
+
+    class _CP:
+        def __init__(self, code: int, stdout: str) -> None:
+            self.returncode = code
+            self.stdout = stdout
+            self.stderr = ""
+
+    def _run(args, *a, **k):
+        if args[0] == "/usr/bin/agy" and len(args) > 1 and args[1] in answers:
+            return _CP(*answers[args[1]])
+        return base(args, *a, **k)
+
+    monkeypatch.setattr(check_mod.shutil, "which", lambda b: f"/usr/bin/{b}")
+    monkeypatch.setattr(check_mod.subprocess, "run", _run)
+    _fake_sandbox_ok(monkeypatch)
+
+
+def test_check_agy_renders_binary_model_and_signin_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _healthy_agy_repo(tmp_path)
+    _agy_rows_with(
+        monkeypatch,
+        {"models": (0, "gemini-4-neon-high\ngemini-4-neon-low\n"), "-p": (0, "PONG")},
+    )
+    rows = {r.name: r for r in check_mod._run_all(repo, "agy")}
+    assert rows["agy"].ok
+    assert rows[check_mod.AGY_MODEL_ROW].ok
+    assert "gemini-4-neon-high listed" in rows[check_mod.AGY_MODEL_ROW].message
+    assert rows[check_mod.AGY_SIGNIN_ROW].ok
+    result = runner.invoke(app, ["check", str(repo), "--backend", "agy"])
+    compact = _compact(result.stdout)
+    assert "agymodel" in compact
+    assert "agysignedin" in compact
+
+
+def test_check_agy_missing_model_names_the_plan_remedy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _healthy_agy_repo(tmp_path)
+    _agy_rows_with(monkeypatch, {"models": (0, "gemini-3-flash-low\n"), "-p": (0, "PONG")})
+    row = {r.name: r for r in check_mod._run_all(repo, "agy")}[check_mod.AGY_MODEL_ROW]
+    assert not row.ok
+    assert "gemini-4-neon-high" in row.message
+    assert "Google AI Pro or Ultra" in row.message
+
+
+def test_check_agy_signed_out_and_failed_models_say_sign_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _healthy_agy_repo(tmp_path)
+    _agy_rows_with(
+        monkeypatch,
+        {"models": (1, ""), "-p": (0, "Error: authentication required")},
+    )
+    rows = {r.name: r for r in check_mod._run_all(repo, "agy")}
+    for name in (check_mod.AGY_MODEL_ROW, check_mod.AGY_SIGNIN_ROW):
+        assert not rows[name].ok
+        assert "run agy once in a terminal and sign in" in rows[name].message
+
+
+def test_check_agy_rows_skip_when_binary_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _healthy_agy_repo(tmp_path)
+    monkeypatch.setattr(
+        check_mod.shutil,
+        "which",
+        lambda binary: None if binary == "agy" else f"/usr/bin/{binary}",
+    )
+    monkeypatch.setattr(
+        check_mod.subprocess, "run", _fake_bd_run(readiness_memory=True)
+    )
+    _fake_sandbox_ok(monkeypatch)
+    rows = {r.name: r for r in check_mod._run_all(repo, "agy")}
+    assert rows["agy"].message == "agy not on PATH"
+    assert rows[check_mod.AGY_MODEL_ROW].message == "skipped: agy not on PATH"

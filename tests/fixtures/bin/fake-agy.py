@@ -6,7 +6,9 @@ stream-json fixture on stdout, and exits ``FAKE_AGY_EXIT`` (default 0).
 ``FAKE_AGY_DENY=notice`` adds agy's stderr soft-deny notice,
 ``FAKE_AGY_DENY=result`` replaces the final result with one carrying
 ``denied_actions``, and ``FAKE_AGY_MODE_WARNING=1`` adds the harmless
-``--mode auto`` stderr warning.
+``--mode auto`` stderr warning. ``agy models`` prints ``FAKE_AGY_MODELS``
+(default ``gemini-4-neon-high``) one slug per line and exits
+``FAKE_AGY_MODELS_EXIT`` (default 0).
 """
 
 from __future__ import annotations
@@ -27,6 +29,10 @@ def main() -> int:
     argv_path = os.environ.get("FAKE_AGY_ARGV")
     if argv_path:
         Path(argv_path).write_text(json.dumps(sys.argv[1:]))
+    if sys.argv[1:2] == ["models"]:
+        for slug in os.environ.get("FAKE_AGY_MODELS", "gemini-4-neon-high").split():
+            print(slug)
+        return int(os.environ.get("FAKE_AGY_MODELS_EXIT", "0"))
     deny = os.environ.get("FAKE_AGY_DENY", "")
     if os.environ.get("FAKE_AGY_MODE_WARNING"):
         print(
