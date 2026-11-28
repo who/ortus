@@ -131,7 +131,11 @@ from ortus.core.pin_skew import (
     release_pin_skew_park,
     tag_pin_skew_claims,
 )
-from ortus.core.worker_failure import classify_worker_window, failure_log_line
+from ortus.core.worker_failure import (
+    WindowFailure,
+    classify_worker_window,
+    failure_log_line,
+)
 from ortus.core.routing import RouteOverrides, phase_profiles
 
 
@@ -1546,6 +1550,39 @@ def _await_result_line(
         sleep(min(poll, remaining))
 
 
+def _classify_reaped_window(
+    *,
+    exit_code: int | None,
+    timed_out: bool,
+    reap_reasons: list[str],
+    log_path: Path,
+    start_offset: int,
+) -> WindowFailure | None:
+    """How this window failed, or None when it did not.
+
+    A window the harness reaped because it met the done bar closed its bead
+    and pushed before the reap, so it succeeded whatever the kill left in its
+    exit status: the 1 or 137 a reaped group returns, and a `result` line that
+    never arrived inside the grace, are telemetry about the reap rather than
+    evidence the work failed. Ranking that exit as an Ortus harness bug is how
+    finished windows were counted as failures (ortus-3nlp). A watchdog timeout
+    still classifies, because the done bar cannot have fired on that path.
+    """
+
+    if (
+        not timed_out
+        and reap_reasons
+        and reap_reasons[-1].startswith(_DONE_BAR_REASON)
+    ):
+        return None
+    return classify_worker_window(
+        exit_code=exit_code,
+        timed_out=timed_out,
+        log_path=log_path,
+        start_offset=start_offset,
+    )
+
+
 def _announce_wedged_escalation(escalated: tuple[str, int]) -> None:
     """Session-end hint naming the escalation instead of 'run grind again'."""
     issue_id, windows = escalated
@@ -2643,7 +2680,8 @@ def grind(
                                     + (
                                         "flushed"
                                         if flushed
-                                        else f"not written within {_RESULT_GRACE_S:g}s"
+                                        else f"not written within {_RESULT_GRACE_S:g}s "
+                                        "(telemetry only; the window succeeded)"
                                     )
                                 )
                             write_log(f"iter {iters_run}: {reason}; reaping worker")
@@ -2748,10 +2786,12 @@ def grind(
                 # marker is a plain ortus line, so every surface that reads
                 # these logs keeps rendering it as text, and `ortus cost`
                 # parses it into per-backend, per-model rates. A window that
-                # ended well is not classified at all.
-                window_failure = classify_worker_window(
+                # ended well is not classified at all, and a window reaped
+                # on the done bar ended well however late its result line.
+                window_failure = _classify_reaped_window(
                     exit_code=rc,
                     timed_out=worker_timed_out,
+                    reap_reasons=reap_reasons,
                     log_path=log,
                     start_offset=phase_offset,
                 )

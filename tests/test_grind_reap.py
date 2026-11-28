@@ -660,3 +660,64 @@ def test_agy_failed_result_still_ends_the_wait_and_half_lines_do_not(
         handle.write('OR"}\n')
     _offset, found = grind_mod._scan_for_result(log, 0)
     assert found
+
+
+def test_done_bar_reap_with_late_result_line_is_not_a_harness_bug(
+    tmp_path: Path,
+) -> None:
+    """A window reaped on the done bar succeeded even when its result line
+    never arrived and the reaped group exited 1 or 137."""
+    log = tmp_path / "worker.log"
+    log.write_text('{"event":"message","text":"closed and pushed"}\n', "utf-8")
+    assert not grind_mod._await_result_line(
+        log, start_offset=0, grace=0.0, poll=0.0,
+        clock=lambda: 0.0, sleep=lambda _s: None,
+    )
+    for rc in (1, 137):
+        assert grind_mod._classify_reaped_window(
+            exit_code=rc,
+            timed_out=False,
+            reap_reasons=["done bar met (closed 5->6, in sync)"],
+            log_path=log,
+            start_offset=0,
+        ) is None
+
+
+def test_reap_without_done_bar_still_classifies_as_harness_bug(
+    tmp_path: Path,
+) -> None:
+    """Only the done bar excuses the exit: a flagged reap or no reap at all
+    still names the unexplained exit an Ortus harness bug."""
+    from ortus.core.worker_failure import WorkerFailure
+
+    log = tmp_path / "worker.log"
+    log.write_text('{"event":"message","text":"working"}\n', "utf-8")
+    for reasons in ([], ["claim flagged human (ortus-x)"]):
+        failure = grind_mod._classify_reaped_window(
+            exit_code=1,
+            timed_out=False,
+            reap_reasons=reasons,
+            log_path=log,
+            start_offset=0,
+        )
+        assert failure is not None
+        assert failure.failure is WorkerFailure.ORTUS_HARNESS_BUG
+
+
+def test_watchdog_timeout_still_classifies_after_done_bar_reason(
+    tmp_path: Path,
+) -> None:
+    """A real timeout is never excused by a stale done-bar reason."""
+    from ortus.core.worker_failure import WorkerFailure
+
+    log = tmp_path / "worker.log"
+    log.write_text("", "utf-8")
+    failure = grind_mod._classify_reaped_window(
+        exit_code=143,
+        timed_out=True,
+        reap_reasons=["done bar met (closed 5->6, in sync)"],
+        log_path=log,
+        start_offset=0,
+    )
+    assert failure is not None
+    assert failure.failure is WorkerFailure.TIMEOUT
