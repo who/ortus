@@ -340,6 +340,23 @@ def test_init_force_preserves_host_gitignore_lines(tmp_path: Path) -> None:
     assert ".gitignore ortus section" in (result.stdout + result.stderr)
 
 
+def test_init_gitignore_ignores_ortus_flock_files(tmp_path: Path) -> None:
+    """A grind's `.beads/ortus.flock` must not leave a fresh init's tree dirty."""
+    target = tmp_path / "fresh"
+    host = "# host rules\nmodels/\n"
+    target.mkdir()
+    (target / ".gitignore").write_text(host, encoding="utf-8")
+    result = runner.invoke(app, ["init", str(target)])
+    assert result.exit_code == 0, result.stdout + result.stderr
+    text = (target / ".gitignore").read_text(encoding="utf-8")
+    begin = text.index("# BEGIN ortus block=gitignore")
+    end = text.index("# END ortus block=gitignore")
+    section = text[begin:end].splitlines()
+    assert ".beads/*.flock" in section
+    assert ".beads/" not in section and ".beads/*" not in section
+    assert text.startswith(host)
+
+
 def test_init_force_adopts_a_premarker_gitignore(tmp_path: Path) -> None:
     """A `.gitignore` written before the markers existed loses nothing."""
     target = tmp_path / "fresh"
