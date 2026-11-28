@@ -9,10 +9,10 @@ from typing import TYPE_CHECKING, Literal
 if TYPE_CHECKING:
     from ortus.core.config import Config
 
-BackendName = Literal["claude", "codex", "grok", "local", "opencode"]
+BackendName = Literal["claude", "codex", "grok", "local", "opencode", "agy"]
 
 #: The backend names as every "expected ..." message spells them.
-BACKEND_NAMES_PROSE = "claude, codex, grok, local, or opencode"
+BACKEND_NAMES_PROSE = "claude, codex, grok, local, opencode, or agy"
 
 
 class Phase(str, Enum):
@@ -57,6 +57,15 @@ SUPPORTED_EFFORTS: dict[str, frozenset[str]] = {
     # table validates against the same variant names.
     "local": _OPENCODE_EFFORTS,
     "opencode": _OPENCODE_EFFORTS,
+    "agy": frozenset({"low", "medium", "high", "xhigh"}),
+}
+
+#: The (model, reasoning_effort) a backend runs every phase on when neither
+#: the CLI nor a profile table names one. agy is pinned so its window markers
+#: and logs never read `provider-default`; a backend absent here keeps its
+#: provider defaults.
+PINNED_DEFAULT_PROFILES: dict[str, tuple[str, str]] = {
+    "agy": ("gemini-4-neon", "high"),
 }
 
 

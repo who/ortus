@@ -219,13 +219,14 @@ def render_all(
     # `local` and `opencode` share a config file, so widening to every backend
     # would name it twice; the ordered de-duplication renders each file once
     # while keeping the slot order the backends were given in. A merged config
-    # has no template and is left to its merge.
+    # has no template and is left to its merge. A backend with no project
+    # config at all (`agy` reads `AGENTS.md`) contributes nothing to the slot.
     names: tuple[str, ...] = tuple(
         dict.fromkeys(
             rendered
             for name in BUNDLED_TEMPLATES
             for rendered in (
-                tuple(BACKEND_TEMPLATES[b] for b in selected)
+                tuple(BACKEND_TEMPLATES[b] for b in selected if b in BACKEND_TEMPLATES)
                 if name == ".claude/settings.json"
                 else (name,)
             )

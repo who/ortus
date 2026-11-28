@@ -23,6 +23,7 @@ from ortus.core.grind_loop import DEFAULT_INTEGRATION_BRANCH
 from ortus.core.local_backend import LOCAL_TABLE_BACKENDS, parse_local_table
 from ortus.core.profiles import (
     BACKEND_NAMES_PROSE,
+    PINNED_DEFAULT_PROFILES,
     AgentProfile,
     Phase,
     ProfileError,
@@ -139,17 +140,30 @@ class Config:
         model: str | None = None,
         reasoning_effort: str | None = None,
     ) -> AgentProfile:
-        """Resolve CLI field overrides over project, user, then provider defaults."""
+        """Resolve CLI field overrides over project, user, then pinned or
+        provider defaults.
+
+        A backend in `PINNED_DEFAULT_PROFILES` fills each field the CLI and
+        the profile tables both left unset from its pin, one field at a time.
+        """
         table = self.values.get("profiles", {}).get(backend, {}).get(phase.value, {})
+        resolved_model = model if model is not None else table.get("model")
+        resolved_effort = (
+            reasoning_effort
+            if reasoning_effort is not None
+            else table.get("reasoning_effort")
+        )
+        pinned = PINNED_DEFAULT_PROFILES.get(backend)
+        if pinned is not None:
+            if resolved_model is None:
+                resolved_model = pinned[0]
+            if resolved_effort is None:
+                resolved_effort = pinned[1]
         return validate_profile_values(
             backend,
             phase,
-            model=model if model is not None else table.get("model"),
-            reasoning_effort=(
-                reasoning_effort
-                if reasoning_effort is not None
-                else table.get("reasoning_effort")
-            ),
+            model=resolved_model,
+            reasoning_effort=resolved_effort,
         )
 
 

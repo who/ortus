@@ -379,13 +379,13 @@ def test_profiles_local_accepts_opencode_variants(tmp_path: Path) -> None:
 
 def test_backend_all_message_names_local(tmp_path: Path) -> None:
     _write_toml(tmp_path / ".ortusrc", 'backend = "all"\n')
-    with pytest.raises(ProfileError, match="claude, codex, grok, local, or opencode"):
+    with pytest.raises(ProfileError, match="claude, codex, grok, local, opencode, or agy"):
         load_config(repo=tmp_path, home=tmp_path / "home")
 
 
 def test_unknown_profile_backend_message_names_local(tmp_path: Path) -> None:
     _write_toml(tmp_path / ".ortusrc", '[profiles.other.plan]\nmodel = "x"\n')
-    with pytest.raises(ProfileError, match="claude, codex, grok, local, or opencode"):
+    with pytest.raises(ProfileError, match="claude, codex, grok, local, opencode, or agy"):
         load_config(repo=tmp_path, home=tmp_path / "home")
 
 
@@ -499,3 +499,63 @@ def test_dream_table_overrides_defaults(tmp_path: Path) -> None:
     assert settings["orchestrator_max_tokens"] == 1000
     assert settings["budget_tokens"] == DREAM_DEFAULTS["budget_tokens"]
     assert dream_settings(load_config(repo=tmp_path / "none", home=tmp_path / "home")) == DREAM_DEFAULTS
+
+
+def test_default_backend_is_claude(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no config file and no ORTUS_BACKEND, the run backend is claude."""
+    from ortus.core.agent import resolve_backend
+
+    monkeypatch.delenv("ORTUS_BACKEND", raising=False)
+    cfg = load_config(repo=tmp_path, home=tmp_path / "home")
+    assert cfg.get("backend", "claude") == "claude"
+    assert resolve_backend(repo=tmp_path, home=tmp_path / "home") == "claude"
+
+
+def test_agy_profiles_default_to_pinned_neon_high(tmp_path: Path) -> None:
+    cfg = load_config(repo=tmp_path, home=tmp_path / "home")
+    for phase in Phase:
+        profile = cfg.resolve_profile("agy", phase)
+        assert profile.model == "gemini-4-neon"
+        assert profile.reasoning_effort == "high"
+        assert "provider-default" not in profile.display_name
+
+
+def test_agy_pinned_defaults_yield_to_table_and_cli_per_field(tmp_path: Path) -> None:
+    _write_toml(
+        tmp_path / ".ortusrc",
+        '[profiles.agy.implement]\nmodel = "gemini-other"\n',
+    )
+    cfg = load_config(repo=tmp_path, home=tmp_path / "home")
+    table = cfg.resolve_profile("agy", Phase.IMPLEMENT)
+    assert (table.model, table.reasoning_effort) == ("gemini-other", "high")
+    cli = cfg.resolve_profile("agy", Phase.IMPLEMENT, reasoning_effort="low")
+    assert (cli.model, cli.reasoning_effort) == ("gemini-other", "low")
+
+
+def test_agy_pin_leaves_other_backends_on_provider_defaults(tmp_path: Path) -> None:
+    cfg = load_config(repo=tmp_path, home=tmp_path / "home")
+    profile = cfg.resolve_profile("codex", Phase.IMPLEMENT)
+    assert profile.model is None
+    assert profile.reasoning_effort is None
+
+
+@pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh"])
+def test_agy_accepts_supported_efforts(tmp_path: Path, effort: str) -> None:
+    _write_toml(
+        tmp_path / ".ortusrc",
+        f'[profiles.agy.implement]\nreasoning_effort = "{effort}"\n',
+    )
+    cfg = load_config(repo=tmp_path, home=tmp_path / "home")
+    assert cfg.resolve_profile("agy", Phase.IMPLEMENT).reasoning_effort == effort
+
+
+@pytest.mark.parametrize("effort", ["max", "none", "minimal"])
+def test_agy_rejects_efforts_outside_its_set(tmp_path: Path, effort: str) -> None:
+    _write_toml(
+        tmp_path / ".ortusrc",
+        f'[profiles.agy.implement]\nreasoning_effort = "{effort}"\n',
+    )
+    with pytest.raises(ProfileError, match="high, low, medium, xhigh"):
+        load_config(repo=tmp_path, home=tmp_path / "home")

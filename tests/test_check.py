@@ -1974,3 +1974,59 @@ def test_verification_row_is_in_every_backend_table(
     _never_probe(monkeypatch)
     names = [r.name for r in check_mod._run_all(repo, "codex")]
     assert names.index(".ortusrc") + 1 == names.index("verification")
+
+
+def _healthy_agy_repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "agy-healthy"
+    (repo / ".beads").mkdir(parents=True)
+    (repo / ".codegraph").mkdir()
+    (repo / ".ortusrc").write_text('backend = "agy"\n')
+    _healthy_agent_files(repo)
+    return repo
+
+
+def test_check_agy_binary_row_and_no_settings_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _healthy_agy_repo(tmp_path)
+    seen: list[str] = []
+
+    def which(binary: str) -> str:
+        seen.append(binary)
+        return f"/usr/bin/{binary}"
+
+    monkeypatch.setattr(check_mod.shutil, "which", which)
+    monkeypatch.setattr(
+        check_mod.subprocess, "run", _fake_bd_run(readiness_memory=True)
+    )
+    _fake_sandbox_ok(monkeypatch)
+    result = runner.invoke(app, ["check", str(repo), "--backend", "agy"])
+    assert "agy" in seen
+    assert "claude" not in seen
+    compact = _compact(result.stdout)
+    assert "/usr/bin/agy" in compact
+    assert "agyprojectconfig" in compact
+    assert "noneneeded—agyreadsAGENTS.md" in compact
+    assert ".claude/settings.json" not in result.stdout
+    rows = {r.name: r for r in check_mod._run_all(repo, "agy")}
+    assert rows["agy"].ok
+    assert rows[check_mod.AGY_SETTINGS_ROW].ok
+    assert rows[check_mod.AGY_SETTINGS_ROW].level == "strict"
+
+
+def test_check_agy_binary_missing_on_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _healthy_agy_repo(tmp_path)
+    monkeypatch.setattr(
+        check_mod.shutil,
+        "which",
+        lambda binary: None if binary == "agy" else f"/usr/bin/{binary}",
+    )
+    monkeypatch.setattr(
+        check_mod.subprocess, "run", _fake_bd_run(readiness_memory=True)
+    )
+    _fake_sandbox_ok(monkeypatch)
+    rows = {r.name: r for r in check_mod._run_all(repo, "agy")}
+    assert not rows["agy"].ok
+    assert rows["agy"].message == "agy not on PATH"

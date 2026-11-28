@@ -47,6 +47,7 @@ class WorkerRoute(str, Enum):
     CODEX = "codex"
     GROK = "grok"
     OPENCODE = "opencode"
+    AGY = "agy"
 
 
 WORKER_ROUTES = tuple(WorkerRoute)

@@ -407,3 +407,21 @@ def test_init_installs_the_tracker_git_hooks(tmp_path: Path) -> None:
     assert hook.is_file(), sorted(p.name for p in hooks_dir.iterdir())
     assert os.access(hook, os.X_OK), "git only runs a hook it may execute"
     assert "bd hooks run pre-commit" in hook.read_text(encoding="utf-8")
+
+
+def test_init_backend_agy_pins_agy_without_a_settings_dir(tmp_path: Path) -> None:
+    target = tmp_path / "agy"
+    result = runner.invoke(app, ["init", str(target), "--backend", "agy"])
+    assert result.exit_code == 0, (result.stdout or "") + (result.stderr or "")
+    assert _ortusrc(target)["backend"] == "agy"
+    assert not (target / ".agy").exists()
+    assert not (target / ".claude" / "settings.json").exists()
+    assert (target / "AGENTS.md").is_file()
+
+
+def test_init_backend_all_still_pins_claude_and_skips_agy(tmp_path: Path) -> None:
+    target = tmp_path / "all"
+    result = runner.invoke(app, ["init", str(target), "--backend", "all"])
+    assert result.exit_code == 0, (result.stdout or "") + (result.stderr or "")
+    assert _ortusrc(target)["backend"] == "claude"
+    assert not (target / ".agy").exists()

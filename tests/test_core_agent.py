@@ -241,7 +241,7 @@ def _install_opencode(home: Path, script: str = "#!/bin/sh\nexit 0\n") -> Path:
 
 def test_local_is_a_legal_backend(tmp_path: Path) -> None:
     home = tmp_path / "home"
-    assert BACKENDS == ("claude", "codex", "grok", "local", "opencode")
+    assert BACKENDS == ("claude", "codex", "grok", "local", "opencode", "agy")
     assert BACKEND_BINARIES["local"] == BACKEND_BINARIES["opencode"] == "opencode"
     assert resolve_backend("local", repo=tmp_path, home=home) == "local"
     with pytest.raises(BackendError, match="claude, codex, grok, local"):
@@ -554,3 +554,21 @@ def test_opencode_verify_readonly_denies_write_tools_in_the_child(
     assert json.loads(implement_log.read_text().strip()) == inherited
 
     assert list(repo.iterdir()) == []
+
+
+def test_agy_is_a_legal_backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert "agy" in BACKENDS
+    assert BACKEND_BINARIES["agy"] == "agy"
+    assert resolve_backend("agy", repo=tmp_path, home=tmp_path / "home") == "agy"
+    monkeypatch.setenv("ORTUS_BACKEND", "agy")
+    assert resolve_backend(repo=tmp_path, home=tmp_path / "home") == "agy"
+
+
+def test_agy_unknown_backend_message_lists_agy(tmp_path: Path) -> None:
+    with pytest.raises(BackendError, match="opencode, agy"):
+        resolve_backend("nope", repo=tmp_path, home=tmp_path / "home")
+
+
+def test_make_runner_agy_refuses_rather_than_falling_back_to_claude() -> None:
+    with pytest.raises(BackendError, match="agy runner is not built yet"):
+        make_runner("agy")

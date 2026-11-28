@@ -298,3 +298,24 @@ def test_optional_codegraph_uses_selected_probe_policy(setup_routes, tmp_path, m
     assert (
         "policy is off" if mode == CodeGraphMode.OFF else "policy: auto"
     ) in bundle.phase_contract_text
+
+
+def test_route_enum_carries_agy():
+    assert WorkerRoute("agy") is WorkerRoute.AGY
+    assert WorkerRoute.AGY in routing.WORKER_ROUTES
+
+
+def test_agy_baseline_uses_the_generic_binary_check(monkeypatch):
+    seen: list[str] = []
+
+    def which(name, **kwargs):
+        seen.append(name)
+        return f"/bin/{name}"
+
+    monkeypatch.setattr(routing.shutil, "which", which)
+    plan = routing.plan_routes(Config(), "agy")
+    assert plan.baseline == WorkerRoute.AGY
+    assert seen == ["agy"]
+    monkeypatch.setattr(routing.shutil, "which", lambda name, **kw: None)
+    with pytest.raises(routing.RoutePreparationError, match="agy executable"):
+        routing.plan_routes(Config(), "agy")

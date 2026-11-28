@@ -47,8 +47,15 @@ from ortus.core.local_backend import (
 )
 from ortus.core.profiles import AgentProfile, Phase as Phase, ProfileError
 
-Backend = Literal["claude", "codex", "grok", "local", "opencode"]
-BACKENDS: tuple[Backend, ...] = ("claude", "codex", "grok", "local", "opencode")
+Backend = Literal["claude", "codex", "grok", "local", "opencode", "agy"]
+BACKENDS: tuple[Backend, ...] = (
+    "claude",
+    "codex",
+    "grok",
+    "local",
+    "opencode",
+    "agy",
+)
 #: The executable each backend launches. ``local`` is ``opencode`` under its
 #: older name, so readiness probes look for ``opencode``, not for a binary
 #: called ``local``.
@@ -58,6 +65,7 @@ BACKEND_BINARIES: dict[Backend, str] = {
     "grok": "grok",
     "local": "opencode",
     "opencode": "opencode",
+    "agy": "agy",
 }
 
 # Isolated probe 2026-08-13: grok -p '/goal …' is consumed by the host goal
@@ -607,6 +615,10 @@ def make_runner(
         return CodexRunner()
     if backend == "grok":
         return GrokRunner()
+    if backend == "agy":
+        # Never fall through to ClaudeRunner: an agy route would otherwise
+        # launch `claude` under an agy profile.
+        raise BackendError("the agy runner is not built yet")
     if backend in LOCAL_TABLE_BACKENDS:
         try:
             local = load_local_config(load_config(repo=repo))

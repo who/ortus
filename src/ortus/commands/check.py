@@ -144,6 +144,10 @@ def _binary_check(
     return CheckResult(name, True, f"{path} — {line}")
 
 
+#: The settings row agy earns in place of a config-file check.
+AGY_SETTINGS_ROW = "agy project config"
+
+
 def check_bd() -> CheckResult:
     return _binary_check("bd")
 
@@ -158,6 +162,15 @@ def check_codex() -> CheckResult:
 
 def check_grok() -> CheckResult:
     return _binary_check("grok")
+
+
+def check_agy() -> CheckResult:
+    return _binary_check("agy")
+
+
+def check_agy_settings(repo: Path) -> CheckResult:
+    """agy has no project config to verify: it reads `AGENTS.md`."""
+    return CheckResult(AGY_SETTINGS_ROW, True, "none needed — agy reads AGENTS.md")
 
 
 def check_opencode() -> CheckResult:
@@ -1418,6 +1431,10 @@ def _run_all(repo: Path, backend: str = "claude") -> list[CheckResult]:
         backend_binary = check_opencode
         settings_check = check_opencode_settings
         settings_label = OPENCODE_CONFIG_FILE
+    elif backend == "agy":
+        backend_binary = check_agy
+        settings_check = check_agy_settings
+        settings_label = AGY_SETTINGS_ROW
     else:
         raise ValueError(f"unsupported check backend {backend!r}")
     checks: list[Callable[..., CheckResult]] = [
@@ -1484,7 +1501,7 @@ def check(
         None,
         "--backend",
         help=(
-            "Agent backend to verify (claude|codex|grok|local|opencode); "
+            "Agent backend to verify (claude|codex|grok|local|opencode|agy); "
             "defaults from .ortusrc."
         ),
     ),

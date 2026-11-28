@@ -324,6 +324,12 @@ def _codegraph_cli() -> str | None:
 PROVISIONABLE_BACKENDS: tuple[str, ...] = tuple(
     b for b in BACKENDS if b in BACKEND_TEMPLATES
 )
+#: The backends `ortus init --backend <name>` can pin as the run backend.
+#: Every provisionable backend, plus those with no project config at all:
+#: `agy` reads `AGENTS.md`, so pinning it writes no settings directory.
+INIT_BACKENDS: tuple[str, ...] = PROVISIONABLE_BACKENDS + tuple(
+    b for b in BACKENDS if b not in BACKEND_TEMPLATES
+)
 #: Seconds the post-render reachability probe waits for a pinned local server.
 #: Short because it runs on every local init and is informational only;
 #: `ortus check --backend local` owns the full probe set.
@@ -921,7 +927,11 @@ def _stealth_layout(
             hint="a stealth init cannot write its config over a tracked file",
         )
         raise typer.Exit(code=1)
-    outputs = {BACKEND_TEMPLATES[b]: b for b in backends if b != "claude"}
+    outputs = {
+        BACKEND_TEMPLATES[b]: b
+        for b in backends
+        if b != "claude" and b in BACKEND_TEMPLATES
+    }
     if write_opencode:
         outputs.setdefault(OPENCODE_CONFIG_FILE, run_backend)
     for path, owner in outputs.items():
@@ -1054,7 +1064,8 @@ def init(
         None,
         "--backend",
         help=(
-            "Agent backend to configure (all|claude|codex|grok|local|opencode). Defaults "
+            "Agent backend to configure (all|claude|codex|grok|local|opencode|agy). "
+            "Defaults "
             "to the run backend recorded in .ortusrc, else 'all', which "
             "provisions every backend and pins claude as the run backend."
         ),
@@ -1120,11 +1131,11 @@ def init(
     if (
         backend is not None
         and backend != "all"
-        and backend not in PROVISIONABLE_BACKENDS
+        and backend not in INIT_BACKENDS
     ):
         output.error(
             f"--backend={backend!r} is not recognized",
-            hint=f"choices: all, {', '.join(PROVISIONABLE_BACKENDS)}",
+            hint=f"choices: all, {', '.join(INIT_BACKENDS)}",
         )
         raise typer.Exit(code=1)
 
@@ -1175,13 +1186,13 @@ def init(
                 hint=f"fix {target / '.ortusrc'} or pass --backend",
             )
             raise typer.Exit(code=1)
-        if recorded_backend not in PROVISIONABLE_BACKENDS:
+        if recorded_backend not in INIT_BACKENDS:
             output.error(
                 f".ortusrc records backend = {recorded_backend!r}, "
                 "which is not recognized",
                 hint=(
                     f"fix {target / '.ortusrc'} or pass --backend; "
-                    f"choices: {', '.join(PROVISIONABLE_BACKENDS)}"
+                    f"choices: {', '.join(INIT_BACKENDS)}"
                 ),
             )
             raise typer.Exit(code=1)
@@ -1326,7 +1337,7 @@ def init(
             raise typer.Exit(code=1)
         output.success(f"bd workspace initialized (prefix={resolved_prefix})")
         _normalize_initial_branch(target)
-        if backend in {"codex", "grok", "local", "opencode"}:
+        if backend in BACKENDS and backend != "claude":
             # bd currently installs its Claude integration unconditionally.
             # These files were created moments ago by this init operation, so
             # remove them before rendering the selected backend's config.
