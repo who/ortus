@@ -686,3 +686,192 @@ def test_invalid_args_skips_bead_when_label_write_fails(tmp_path, monkeypatch) -
     assert worker.targets == [ids[0]]
     log_text = tg._grind_log(repo)
     assert f"could not label {ids[0]} human" in log_text
+
+
+# --- operator-owned beads never launch (ortus-aofp) -------------------------
+
+
+def _grind_labeled(
+    tmp_path,
+    monkeypatch,
+    *,
+    beads: int = 1,
+    iterations: int = 1,
+    idle_sleep: int = 0,
+    prepare=None,
+):
+    """Drive grind where the first bead is operator-owned by launch time.
+
+    Every launch that does happen claims its bead, so a worker that ran shows
+    up in `worker.targets`. `prepare(repo, ids, tg)` arranges the race being
+    tested before grind starts.
+    """
+
+    import shutil
+    from pathlib import Path
+
+    from typer.testing import CliRunner
+
+    from ortus.cli import app
+    from ortus.commands import grind as grind_mod
+    from tests import test_grind as tg
+
+    if shutil.which("bd") is None:
+        pytest.skip("bd not on PATH")
+    repo = tg._bd_repo(tmp_path, "labeled")
+    ids = [
+        tg._create_ready_issue(repo, f"leaf {n}", priority=str(n + 1))
+        for n in range(beads)
+    ]
+    worker = _RefusedLaunchRunner(repo, succeed_for=frozenset(ids))
+    tg._fake_sandbox(monkeypatch)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "fake-home"))
+    monkeypatch.setattr(grind_mod, "_make_runner", lambda *a, **k: worker)
+    monkeypatch.setattr(grind_mod.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(
+        grind_mod,
+        "_compose_work_prompt",
+        lambda template, issue, *a, **k: f"/goal work {issue['id']}",
+    )
+    if prepare is not None:
+        prepare(repo, ids, tg, monkeypatch, grind_mod)
+    result = CliRunner().invoke(
+        app,
+        [
+            "grind",
+            str(repo),
+            "--iterations",
+            str(iterations),
+            "--idle-sleep",
+            str(idle_sleep),
+        ],
+    )
+    assert result.exit_code == 0, result.stdout + result.stderr
+    return repo, ids, worker, tg
+
+
+def _flag_human(repo, issue_id: str) -> None:
+    import subprocess
+
+    subprocess.run(
+        ["bd", "label", "add", issue_id, "human"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+
+
+def _label_human_after_queue_read(repo, ids, tg, monkeypatch, grind_mod) -> None:
+    """The first bead is labeled human just after the queue offered it."""
+
+    select = grind_mod.select_ready_issue
+    flagged: list[str] = []
+
+    def select_then_flag(packets, **kwargs):
+        chosen = select(packets, **kwargs)
+        if not flagged:
+            flagged.append(ids[0])
+            _flag_human(repo, ids[0])
+        return chosen
+
+    monkeypatch.setattr(grind_mod, "select_ready_issue", select_then_flag)
+
+
+@pytest.mark.integration
+def test_human_labeled_bead_is_not_launched(tmp_path, monkeypatch) -> None:
+    """AC-1: no worker for a bead labeled human at launch, said in plain words."""
+
+    repo, ids, worker, tg = _grind_labeled(
+        tmp_path, monkeypatch, prepare=_label_human_after_queue_read
+    )
+    assert worker.targets == []
+    log_text = tg._grind_log(repo)
+    assert (
+        f"not launching {ids[0]}: it is labeled human, so no worker runs for it"
+        in log_text
+    )
+    # One skip, then the run ends through an existing exit, not a spin.
+    assert log_text.count(f"not launching {ids[0]}") == 1
+    assert "iters_run=0" in log_text
+
+
+@pytest.mark.integration
+def test_human_skip_continues_with_next_bead(tmp_path, monkeypatch) -> None:
+    """AC-2: the skip writes no failure line and the next bead is worked."""
+
+    repo, ids, worker, tg = _grind_labeled(
+        tmp_path, monkeypatch, beads=2, prepare=_label_human_after_queue_read
+    )
+    assert worker.targets == [ids[1]]
+    log_text = tg._grind_log(repo)
+    assert f"not launching {ids[0]}" in log_text
+    assert "worker failure class=" not in log_text
+    assert tg._issue(repo, ids[1])["status"] == "in_progress"
+
+
+@pytest.mark.integration
+def test_human_labeled_resume_is_not_launched(tmp_path, monkeypatch) -> None:
+    """AC-3: a leftover claim labeled human after startup gets no worker."""
+
+    import subprocess
+
+    def leftover_flagged_late(repo, ids, tg, monkeypatch, grind_mod) -> None:
+        subprocess.run(
+            ["bd", "update", ids[0], "--status=in_progress"],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+        )
+        discipline = grind_mod._enforce_branch_discipline
+
+        def then_operator_flags(*args, **kwargs):
+            # The window's snapshot already counted the claim; the operator
+            # flags it before the launch.
+            discipline(*args, **kwargs)
+            if kwargs.get("phase") == "pre-iter":
+                _flag_human(repo, ids[0])
+
+        monkeypatch.setattr(
+            grind_mod, "_enforce_branch_discipline", then_operator_flags
+        )
+
+    repo, ids, worker, tg = _grind_labeled(
+        tmp_path, monkeypatch, prepare=leftover_flagged_late
+    )
+    log_text = tg._grind_log(repo)
+    assert f"recovery: resuming the single claimed issue {ids[0]}" in log_text
+    assert worker.targets == []
+    assert f"not launching {ids[0]}: it is labeled human" in log_text
+    assert "continuing leftover claim" not in log_text
+
+
+@pytest.mark.integration
+def test_label_read_error_does_not_launch(tmp_path, monkeypatch) -> None:
+    """AC-4: a tracker error on the launch label read spawns no worker."""
+
+    import subprocess
+
+    def labels_unreadable(repo, ids, tg, monkeypatch, grind_mod) -> None:
+        def offline(self, issue_id):
+            raise grind_mod.BdError(["bd", "show", issue_id], 1, "tracker offline")
+
+        def idle(seconds):
+            # While grind idles on the unanswered read, the bead is closed
+            # elsewhere, so the run drains instead of asking forever.
+            subprocess.run(
+                ["bd", "close", ids[0]],
+                cwd=repo,
+                check=True,
+                capture_output=True,
+            )
+
+        monkeypatch.setattr(grind_mod.BdClient, "labels_of", offline)
+        monkeypatch.setattr(grind_mod.time, "sleep", idle)
+
+    repo, ids, worker, tg = _grind_labeled(
+        tmp_path, monkeypatch, idle_sleep=60, prepare=labels_unreadable
+    )
+    assert worker.targets == []
+    log_text = tg._grind_log(repo)
+    assert f"not launching {ids[0]}: could not read its labels" in log_text
+    assert "queue drained" in log_text

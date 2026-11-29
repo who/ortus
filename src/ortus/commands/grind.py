@@ -1439,6 +1439,39 @@ def _claim_excluded_labels(bd: BdClient, issue_id: str) -> list[str]:
     return sorted(labels & set(EXCLUDED_LABELS))
 
 
+def _launch_excluded_labels(
+    bd: BdClient,
+    issue_id: str,
+    write_log: Callable[[str], None],
+    *,
+    window: int,
+) -> list[str] | None:
+    """Excluded labels on the bead about to launch, or None when unanswered.
+
+    Read just before the worker starts, because neither the resume path nor
+    a queue read taken a moment earlier proves the bead is still the
+    machine's. Unlike the startup resume check, a failed read does not fail
+    open: a worker launched for a bead the operator owns costs a whole
+    window, so an unread label means no launch this pass.
+    """
+
+    try:
+        labels = bd.labels_of(issue_id)
+    except Exception as exc:
+        write_log(
+            f"iter {window}: not launching {issue_id}: could not read its "
+            f"labels ({exc}); idle-sleeping"
+        )
+        return None
+    excluded = sorted({str(label) for label in labels} & set(EXCLUDED_LABELS))
+    if excluded:
+        write_log(
+            f"iter {window}: not launching {issue_id}: it is labeled "
+            f"{', '.join(excluded)}, so no worker runs for it"
+        )
+    return excluded
+
+
 def _escalate_wedged_claim(
     bd: BdClient,
     issue_id: str,
@@ -1621,12 +1654,17 @@ def _classify_reaped_window(
     evidence the work failed. Ranking that exit as an Ortus harness bug is how
     finished windows were counted as failures (ortus-3nlp). A watchdog timeout
     still classifies, because the done bar cannot have fired on that path.
+
+    A window reaped because its claim was flagged human is not a failure
+    either: grind ended it on purpose once the worker took the PLAN-GAP exit,
+    so the kill it ordered says nothing about the worker hanging. Filing it
+    through the exit-code reader recorded that deliberate reap as a timeout.
     """
 
     if (
         not timed_out
         and reap_reasons
-        and reap_reasons[-1].startswith(_DONE_BAR_REASON)
+        and reap_reasons[-1].startswith((_DONE_BAR_REASON, _FLAGGED_REASON))
     ):
         return None
     return classify_worker_window(
@@ -2497,6 +2535,21 @@ def grind(
                             )
                         break
                     issue_id = target_issue["id"]
+                    # The queue read filtered excluded labels, but a resume
+                    # names its bead directly and a label can land between
+                    # the read and the launch. Ask the bead itself.
+                    launch_labels = _launch_excluded_labels(
+                        bd, issue_id, write_log, window=iters_run + 1
+                    )
+                    if launch_labels is None:
+                        if idle_sleep > 0:
+                            time.sleep(idle_sleep)
+                        continue
+                    if launch_labels:
+                        refused_launch_ids.add(issue_id)
+                        if resume_issue_id == issue_id:
+                            resume_issue_id = None
+                        continue
                     # A check program the worker cannot find fails on every
                     # issue using that toolchain, so it halts the run before
                     # anything claims, binds, or prompts for this issue.
