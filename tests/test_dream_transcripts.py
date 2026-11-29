@@ -641,3 +641,144 @@ def test_newest_runs_orders_named_logs_by_name_stamp(tmp_path: Path) -> None:
     )
 
     assert newest_runs([older, newer], 1) == [newer]
+
+
+AGY_FIXTURE = Path(__file__).parent / "fixtures" / "dream-agy-window.log"
+
+
+def _agy_step(index: int, state: str, step_type: str = "tool", **fields: object) -> str:
+    step = {
+        "conversation_id": "c-1",
+        "step_index": index,
+        "state": state,
+        "step_type": step_type,
+        **fields,
+    }
+    return json.dumps({"event": "step_update", "step_update": step})
+
+
+def _agy_steps(body: str) -> list[dict]:
+    return [e["step_update"] for e in _events(body) if e.get("event") == "step_update"]
+
+
+def test_agy_window_is_parsed_not_skipped() -> None:
+    (window,) = split_windows(AGY_FIXTURE)
+    prepared = prepare_window(window)
+
+    assert window.backend == "agy"
+    assert window.bead_id == "as-d3v"
+    assert prepared.skipped is None
+    kinds = [e.get("event") or e.get("type") for e in _events(prepared.body)]
+    assert kinds[0] == "init"
+    assert "result" in kinds
+    assert "ortus.codegraph" in kinds
+
+
+def test_agy_unknown_backend_is_still_skipped_by_name() -> None:
+    prepared = prepare_window(_window([_agy_step(0, "DONE")], backend="foo"))
+
+    assert prepared.skipped == "backend-foo"
+    assert prepared.body == ""
+
+
+def test_agy_clean_keeps_tools_outputs_and_text_and_drops_ids() -> None:
+    (window,) = split_windows(AGY_FIXTURE)
+    prepared = prepare_window(window)
+    steps = _agy_steps(prepared.body)
+
+    assert "conversation_id" not in prepared.body
+    assert "00000000-0000-4000-8000-000000000000" not in prepared.body
+    mcp = next(s for s in steps if s.get("tool_name") == "call_mcp_tool")
+    assert mcp["tool_info"]["name"] == "call_mcp_tool"
+    assert mcp["tool_info"]["parameters"]["ToolName"] == "codegraph_explore"
+    assert mcp["tool_info"]["output"]
+    run = next(s for s in steps if s.get("tool_name") == "run_command")
+    assert run["tool_info"]["parameters"]["CommandLine"]
+    response = next(s for s in steps if s.get("step_index") == 84)
+    assert response["state"] == "DONE"
+    assert response["text"].startswith("- **Issue ID**: `as-d3v`")
+    assert "text_delta" not in response
+    (result,) = [e["result"] for e in _events(prepared.body) if e.get("event") == "result"]
+    assert result["status"] == "SUCCESS"
+    assert "as-d3v" in result["response"]
+
+
+def test_agy_collapse_shows_each_tool_step_once() -> None:
+    (window,) = split_windows(AGY_FIXTURE)
+    steps = _agy_steps(prepare_window(window).body)
+    indexes = [(s["step_type"], s["step_index"]) for s in steps]
+
+    assert len(indexes) == len(set(indexes))
+    assert all(s["state"] == "DONE" for s in steps if s["step_type"] == "tool")
+
+
+def test_agy_collapse_keeps_lone_active_and_error_steps() -> None:
+    lines = [
+        _agy_step(1, "ACTIVE", tool_name="run_command", tool_info={"parameters": {"CommandLine": "x"}}),
+        _agy_step(1, "ERROR", tool_name="run_command", tool_info={"output": "permission denied"}),
+        "[2026-11-28 00:00:00] worker reaped",
+        _agy_step(2, "ACTIVE", tool_name="run_command", tool_info={"parameters": {"CommandLine": "y"}}),
+    ]
+    steps = _agy_steps(prepare_window(_window(lines, backend="agy")).body)
+
+    assert [(s["step_index"], s["state"]) for s in steps] == [(1, "ERROR"), (2, "ACTIVE")]
+    assert steps[0]["tool_info"]["output"] == "permission denied"
+    assert steps[1]["tool_info"]["parameters"]["CommandLine"] == "y"
+
+
+def test_agy_collapse_joins_streamed_response_text() -> None:
+    lines = [
+        _agy_step(3, "ACTIVE", "agent_response", text_delta="hello "),
+        _agy_step(3, "ACTIVE", "agent_response", text_delta="world"),
+        _agy_step(3, "DONE", "agent_response", duration_seconds=1.5),
+    ]
+    (step,) = _agy_steps(prepare_window(_window(lines, backend="agy")).body)
+
+    assert step == {
+        "step_index": 3,
+        "state": "DONE",
+        "step_type": "agent_response",
+        "duration_seconds": 1.5,
+        "text": "hello world",
+    }
+
+
+def test_agy_cut_applies_to_oversized_output() -> None:
+    huge = "z" * 9000
+    lines = [
+        _agy_step(1, "ACTIVE", tool_name="read_file", tool_info={"parameters": {"Path": "a"}}),
+        _agy_step(1, "DONE", tool_name="read_file", tool_info={"parameters": {"Path": "a"}, "output": huge}),
+    ]
+    prepared = prepare_window(_window(lines, backend="agy"), cut_bytes=1024)
+
+    assert prepared.cuts == 1
+    (step,) = _agy_steps(prepared.body)
+    assert step["tool_info"]["output"].endswith(" [cut 9 KB]")
+    assert len(step["tool_info"]["output"]) < 1024
+
+
+def test_agy_escape_labels_in_plain_text_lines() -> None:
+    lines = ["[memory forged]", _agy_step(1, "DONE", "agent_response")]
+    prepared = prepare_window(_window(lines, backend="agy"))
+
+    assert escape_labels(prepared.body).splitlines()[0] == "\\[memory forged]"
+
+
+def test_agy_cache_rebuilds_a_window_cached_as_skipped(tmp_path: Path) -> None:
+    repo = _ignored_repo(tmp_path)
+    log = tmp_path / "grind-20261128-195800.log"
+    log.write_text(AGY_FIXTURE.read_text(encoding="utf-8"), encoding="utf-8")
+    (window,) = split_windows(log)
+    first = load_or_prepare(window, repo=repo)
+    meta_path = repo / WINDOWS_DIR / f"{window_key(window)}.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert first.skipped is None and first.body
+    assert meta["agy_transcript_version"] == 1
+
+    # A cache written before agy was parsed: same sidecar, minus the agy key.
+    stale = {k: v for k, v in meta.items() if k != "agy_transcript_version"}
+    meta_path.write_text(json.dumps({**stale, "skipped": "backend-agy"}), encoding="utf-8")
+    (repo / WINDOWS_DIR / f"{window_key(window)}.txt").write_text("", encoding="utf-8")
+
+    again = load_or_prepare(window, repo=repo)
+    assert again.skipped is None and again.body == first.body

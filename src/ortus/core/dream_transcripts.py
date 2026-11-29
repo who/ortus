@@ -17,9 +17,13 @@ a cut of any single string past a byte threshold, which leaves its head and a
 marker naming how much went, so a huge file read or test dump cannot crowd
 out the rest of the window.
 
-The Claude stream-json and Codex `exec --json` shapes are understood. A run
-under any other backend is reported as skipped, with that backend named in
-the reason, rather than parsed on a guess.
+The Claude stream-json, Codex `exec --json` and agy `--output-format
+stream-json` shapes are understood. agy writes `{"event": "init"}`, then one
+`{"event": "step_update"}` per step state change (`step_type` of
+`user_input`, `agent_response` or `tool`), then `{"event": "result"}`; each
+step is reported as it opens and again as it ends, so its records collapse
+to one per step. A run under any other backend is reported as skipped, with
+that backend named in the reason, rather than parsed on a guess.
 
 What a reader finally receives is labeled: a `[bead <id>]` header rebuilt
 from bd on every run, then the window inside a `[grind-log ...]` label. Code
@@ -38,7 +42,7 @@ import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 from ortus.core.agent_files import gitignore_match
 from ortus.core.bd import BdError, ensure_protected_terms, scrub_protected_terms
@@ -63,6 +67,17 @@ SKIPPED_UNKNOWN_SHAPE = "unknown-shape"
 #: no backend, which only Claude-era logs wrote.
 _CLAUDE_BACKENDS = (None, "claude")
 _CODEX_BACKENDS = ("codex",)
+_AGY_BACKENDS = ("agy",)
+
+#: agy stream-json event names, read from the `event` key rather than `type`.
+_AGY_EVENTS = frozenset({"init", "step_update", "result"})
+
+#: Ids agy stamps on every record that differ between identical runs.
+_AGY_VOLATILE_KEYS = ("conversation_id",)
+
+#: Bumped when a prepared agy body changes. It rides in agy sidecars only, so
+#: a change here rebuilds agy caches without touching Claude or Codex ones.
+AGY_TRANSCRIPT_VERSION = 1
 
 #: Codex `exec --json` event types. `item.completed` carries every message,
 #: command and its output; `turn.failed` and `error` carry failures. The rest
@@ -203,10 +218,87 @@ def _clean_codex_event(event: dict[str, Any]) -> dict[str, Any] | None:
     return dict(event)
 
 
+def _clean_agy_event(event: dict[str, Any]) -> dict[str, Any] | None:
+    """One agy event without its conversation id, or None when it is not agy's.
+
+    The id is stripped wherever agy puts it: on the record itself, on its
+    `step_update` and on its `result`. Every other field stays.
+    """
+
+    kind = event.get("event")
+    if kind not in _AGY_EVENTS:
+        return None
+    cleaned = {k: v for k, v in event.items() if k not in _AGY_VOLATILE_KEYS}
+    inner = cleaned.get(kind)
+    if isinstance(inner, dict):
+        cleaned[kind] = {k: v for k, v in inner.items() if k not in _AGY_VOLATILE_KEYS}
+    return cleaned
+
+
+def _agy_step(event: dict[str, Any]) -> tuple[Any, Any] | None:
+    """The `(step_type, step_index)` a step record belongs to, or None."""
+
+    step = event.get("step_update")
+    if not isinstance(step, dict) or "step_index" not in step:
+        return None
+    return step.get("step_type"), step.get("step_index")
+
+
+def _merge_agy_step(prior: dict[str, Any], event: dict[str, Any]) -> dict[str, Any]:
+    """One record for a step seen twice: the later state wins, text accumulates.
+
+    A tool step's `DONE` (or `ERROR`) carries the parameters again plus its
+    output and duration, so it replaces the `ACTIVE` record whole. An agent
+    response streams as many `ACTIVE` records each holding a `text_delta`;
+    those join into one `text`, which the closing `DONE` keeps.
+    """
+
+    old = prior["step_update"]
+    new = dict(event["step_update"])
+    text = str(old.get("text") or "") + str(new.pop("text_delta", "") or "")
+    if new.get("state") != "ACTIVE":
+        merged, wrapper = new, event
+    elif old.get("state") == "ACTIVE":
+        merged, wrapper = {**old, **new}, event
+    else:
+        # A late ACTIVE after the step ended adds text, never reopens it.
+        merged, wrapper = dict(old), prior
+    if text:
+        merged["text"] = text
+    return {**wrapper, "step_update": merged}
+
+
+def _collapse_agy(entries: list[str | dict[str, Any]]) -> list[str | dict[str, Any]]:
+    """`entries` with each agy step's records folded into its first position."""
+
+    out: list[str | dict[str, Any]] = []
+    where: dict[tuple[Any, Any], int] = {}
+    for entry in entries:
+        key = _agy_step(entry) if isinstance(entry, dict) else None
+        if key is None:
+            out.append(entry)
+            continue
+        if key in where:
+            index = where[key]
+            out[index] = _merge_agy_step(cast("dict[str, Any]", out[index]), entry)
+            continue
+        step = dict(entry["step_update"])
+        delta = step.pop("text_delta", None)
+        if delta:
+            step["text"] = str(delta)
+        where[key] = len(out)
+        out.append({**entry, "step_update": step})
+    return out
+
+
 def skipped_reason(backend: str | None) -> str | None:
     """Why a window under `backend` is skipped, or None when it is parsed."""
 
-    if backend in _CLAUDE_BACKENDS or backend in _CODEX_BACKENDS:
+    if (
+        backend in _CLAUDE_BACKENDS
+        or backend in _CODEX_BACKENDS
+        or backend in _AGY_BACKENDS
+    ):
         return None
     return f"backend-{backend}"
 
@@ -248,13 +340,15 @@ def prepare_window(
     """The window's body with transport noise removed and huge strings cut.
 
     Plain text lines and JSON objects that are not events of the run's
-    backend (Ortus' own records) are kept verbatim; only Claude or Codex
-    events are cleaned, cut and re-serialized.
+    backend (Ortus' own records) are kept verbatim; only Claude, Codex or
+    agy events are cleaned, cut and re-serialized.
     """
 
     reason = skipped_reason(window.backend)
     if reason is not None:
         return PreparedWindow(window=window, body="", cuts=0, skipped=reason)
+    if window.backend in _AGY_BACKENDS:
+        return _prepare_agy_window(window, cut_bytes)
     if window.backend in _CODEX_BACKENDS:
         types, clean = _CODEX_TYPES, _clean_codex_event
     else:
@@ -270,6 +364,30 @@ def prepare_window(
         if cleaned is None:
             continue
         cut, count = _cut(cleaned, cut_bytes)
+        cuts += count
+        kept.append(json.dumps(cut, ensure_ascii=False, separators=(",", ":")))
+    return PreparedWindow(window=window, body="\n".join(kept), cuts=cuts)
+
+
+def _prepare_agy_window(window: BeadWindow, cut_bytes: int) -> PreparedWindow:
+    """An agy window: events cleaned and collapsed per step, then cut.
+
+    Collapsing comes before the cut so a streamed response is cut as the
+    one string a reader sees, not delta by delta.
+    """
+
+    entries: list[str | dict[str, Any]] = []
+    for line in window.lines:
+        event = _as_object(line)
+        cleaned = None if event is None else _clean_agy_event(event)
+        entries.append(line if cleaned is None else cleaned)
+    kept: list[str] = []
+    cuts = 0
+    for entry in _collapse_agy(entries):
+        if isinstance(entry, str):
+            kept.append(entry)
+            continue
+        cut, count = _cut(entry, cut_bytes)
         cuts += count
         kept.append(json.dumps(cut, ensure_ascii=False, separators=(",", ":")))
     return PreparedWindow(window=window, body="\n".join(kept), cuts=cuts)
@@ -431,7 +549,7 @@ def _sidecar(window: BeadWindow, cut_bytes: int) -> dict[str, Any] | None:
         stat = window.log_path.stat()
     except OSError:
         return None
-    return {
+    sidecar: dict[str, Any] = {
         "log_path": str(window.log_path),
         "size": stat.st_size,
         "mtime_ns": stat.st_mtime_ns,
@@ -440,6 +558,11 @@ def _sidecar(window: BeadWindow, cut_bytes: int) -> dict[str, Any] | None:
         "transcript_version": TRANSCRIPT_VERSION,
         "cut_bytes": cut_bytes,
     }
+    if window.backend in _AGY_BACKENDS:
+        # An agy window cached as skipped before it was parsed lacks this
+        # key, so it is rebuilt; Claude and Codex sidecars are unchanged.
+        sidecar["agy_transcript_version"] = AGY_TRANSCRIPT_VERSION
+    return sidecar
 
 
 def _cached(

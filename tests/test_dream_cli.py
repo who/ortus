@@ -339,3 +339,22 @@ def test_bad_dream_key_fails_the_run(repo: Path) -> None:
 
     assert result.exit_code == 1
     assert "max_bead" in result.output
+
+
+AGY_FIXTURE = Path(__file__).parent / "fixtures" / "dream-agy-window.log"
+
+
+def test_dry_run_counts_an_agy_window_as_needing_a_reader(repo: Path) -> None:
+    log = repo / "logs" / "grind-20261128-195800.log"
+    shutil.copy(AGY_FIXTURE, log)
+
+    summary = _dry(repo, "--logs", str(log))
+    # The total counts every log; `--logs` scopes the candidates to this one.
+    assert summary["windows_total"] == 3
+    assert summary["candidates"] == 1
+    assert summary["skipped_unknown_shape"] == 0
+
+    result = runner.invoke(app, ["dream", str(repo), "--dry-run", "--logs", str(log)])
+    assert result.exit_code == 0, result.output
+    assert "backend agy" not in result.stdout
+    assert "needing a reader" in result.stdout
