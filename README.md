@@ -83,7 +83,7 @@ ortus grind . --prototype
 | **uv** | install + run ortus | [docs.astral.sh/uv](https://docs.astral.sh/uv/getting-started/installation/) |
 | **bd** (beads) v1.0.0+ | issue tracking (Dolt-backed) | `brew install beads` or [GH release](https://github.com/gastownhall/beads/releases) |
 | **claude**, **codex**, or **grok** | agent running inside `ortus grind`; Claude is the default | [Claude Code](https://github.com/anthropics/claude-code) / [Codex CLI](https://github.com/openai/codex) / Grok Build |
-| **agy** (opt-in) | headless Antigravity CLI worker pinned to `gemini-4-neon` at effort `high`; refuses read-only phases; CodeGraph registered in `.agents/mcp_config.json` | Antigravity CLI |
+| **agy** (opt-in) | headless Antigravity CLI worker pinned to `gemini-4-neon` at effort `high`; read-only phases under a per-launch deny set; CodeGraph registered in `.agents/mcp_config.json` | Antigravity CLI |
 | **opencode** (`local` is its older name) | any OpenAI-compatible server exposing /v1/models and /v1/chat/completions, driven through the opencode CLI | [opencode](https://opencode.ai) + [llama.cpp llama-server](https://github.com/ggml-org/llama.cpp) |
 | **jq** | bd JSON post-processing | `brew install jq` / `apt install jq` |
 | **bwrap** (Linux) or **sandbox-exec** (Mac) | OS-level sandbox for `ortus grind` | `apt install bubblewrap` / built into macOS |

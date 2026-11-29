@@ -556,7 +556,7 @@ def dream(
         help="Reasoning effort for the orchestrator.",
     ),
     backend: Optional[str] = typer.Option(
-        None, "--backend", help="claude, codex, grok, local or opencode."
+        None, "--backend", help="claude, codex, grok, local, opencode or agy."
     ),
     max_beads: Optional[int] = typer.Option(
         None, "--max-beads", min=1, help="Most windows read in one pass (default 40)."

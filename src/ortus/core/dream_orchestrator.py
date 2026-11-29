@@ -38,8 +38,10 @@ from ortus.core.dream_readers import (
     _add_usage,
     _events,
     _write_atomic,
+    is_result_event,
     note_lines,
     reader_prompt,
+    result_usage,
 )
 from ortus.core.dream_transcripts import CACHE_DIR, escape_labels, scrub
 from ortus.core.profiles import AgentProfile
@@ -363,7 +365,7 @@ def parse_answer(log_path: Path) -> ParsedOrchestrator:
     invalid = 0
     result: dict[str, Any] | None = None
     for event in _events(log_path):
-        if event.get("type") == "result":
+        if is_result_event(event):
             result = event
         for text in assistant_text(event):
             for line in text.splitlines():
@@ -380,16 +382,15 @@ def parse_answer(log_path: Path) -> ParsedOrchestrator:
                     else:
                         found[prefix].append(parsed)
                     break
-    usage = result.get("usage") if result is not None else None
-    cost = result.get("total_cost_usd") if result is not None else None
+    usage, cost = result_usage(result)
     return ParsedOrchestrator(
         proposals=tuple(found[PROPOSAL_PREFIX]),
         followups=tuple(found[FOLLOWUP_PREFIX]),
         helped=tuple(found[HELPED_PREFIX]),
         needs=tuple(found[NEED_PREFIX]),
         invalid_lines=invalid,
-        usage=usage if isinstance(usage, dict) else None,
-        cost_usd=float(cost) if isinstance(cost, (int, float)) else None,
+        usage=usage,
+        cost_usd=cost,
     )
 
 

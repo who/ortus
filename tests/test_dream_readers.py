@@ -19,6 +19,7 @@ from ortus.core.dream_readers import (
     INPUTS_DIR,
     DreamReaderError,
     check_context,
+    context_window,
     parse_answer,
     run_readers,
     split_chunks,
@@ -165,6 +166,84 @@ def test_parse_missing_or_duplicate_window_line_is_an_error(tmp_path: Path) -> N
 
     log.write_text(_answer(WINDOW_LINE, WINDOW_LINE), encoding="utf-8")
     assert parse_answer(log).error == "2 ORTUS_DREAM_WINDOW lines"
+
+
+AGY_USAGE = {
+    "input_tokens": 2371,
+    "output_tokens": 121,
+    "thinking_tokens": 90,
+    "cache_read_tokens": 12937,
+    "total_tokens": 2492,
+}
+
+
+def agy_answer(*lines: str) -> str:
+    """An agy stream-json log: split text_delta fragments, then the result.
+
+    The deltas cut the text mid-line the way a live capture does, and the
+    result repeats the whole response, so a parser that read both would see
+    every line twice.
+    """
+
+    text = "\n".join(lines) + "\n"
+    cut = len(text) // 2
+    events = [
+        {"event": "init", "init": {"model": "gemini-4-neon"}},
+        *(
+            {
+                "event": "step_update",
+                "step_update": {"step_type": "agent_response", "text_delta": part},
+            }
+            for part in (text[:cut], text[cut:])
+        ),
+        {
+            "event": "result",
+            "result": {"status": "SUCCESS", "response": text, "usage": AGY_USAGE},
+        },
+    ]
+    return "\n".join(json.dumps(event) for event in events) + "\n"
+
+
+def test_parse_answer_agy_result_response_and_usage(tmp_path: Path) -> None:
+    log = tmp_path / "call.jsonl"
+    log.write_text(agy_answer(_note(GOOD_NOTE), WINDOW_LINE), encoding="utf-8")
+
+    answer = parse_answer(log)
+
+    assert answer.error is None
+    assert answer.notes == (GOOD_NOTE,)
+    assert answer.window == {"outcome": "closed", "notes": 1}
+    assert answer.usage == {
+        "input_tokens": 2371,
+        "cache_read_input_tokens": 12937,
+        "output_tokens": 121,
+        "reasoning_tokens": 90,
+    }
+    assert answer.cost_usd is None
+
+
+def test_parse_answer_agy_without_window_line_is_an_error(tmp_path: Path) -> None:
+    log = tmp_path / "call.jsonl"
+    log.write_text(agy_answer(_note(GOOD_NOTE)), encoding="utf-8")
+    assert parse_answer(log).error == "no ORTUS_DREAM_WINDOW line"
+
+
+def test_parse_answer_claude_shape_unchanged_beside_agy(tmp_path: Path) -> None:
+    log = tmp_path / "call.jsonl"
+    log.write_text(_answer(_note(GOOD_NOTE), WINDOW_LINE), encoding="utf-8")
+    answer = parse_answer(log)
+    assert answer.error is None and answer.notes == (GOOD_NOTE,)
+    assert answer.usage == {"input_tokens": 100, "output_tokens": 10}
+    assert answer.cost_usd == 0.01
+
+
+def test_gemini_4_neon_context_window_is_registered() -> None:
+    assert context_window("gemini-4-neon") == 1_048_576
+    assert context_window("gemini-4-neon-high") == 1_048_576
+    assert check_context("gemini-4-neon", 100_000) is None
+    assert check_context("gemini-4-neon-high", 100_000) is None
+    with pytest.raises(DreamReaderError, match="1048576-token"):
+        check_context("gemini-4-neon", 600_000)
 
 
 def test_parse_zero_notes_with_window_line_is_valid(repo: Path) -> None:

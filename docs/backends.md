@@ -117,8 +117,15 @@ the `permission_denied` failure class rather than read as success.
   `profiles.agy.<phase>` leaves them unset. Accepted efforts are `low`,
   `medium`, `high`, and `xhigh`. `fast` has no agy equivalent, and resume
   starts a fresh context.
-- **Read-only phases.** agy has no proven read-only posture, so a read-only
-  launch is refused: `ortus dream` does not run on agy. Run it on Claude.
+- **Read-only phases.** A read-only launch (`ortus dream`'s readers and
+  orchestrator) swaps the write grant for a per-launch deny set,
+  `{"permissions":{"allow":["mcp(codegraph/*)"],"deny":["command(*)","write_file(*)"]}}`.
+  Deny outranks allow in agy's permission engine, so every shell command
+  (including `git` and `bd`) and every file write is refused while workspace
+  reads and CodeGraph stay available. A live headless run denied a file
+  write, a `git commit`, and a `bd create` under that object and left the
+  tree unchanged. The preflight fails only if the deny set is missing or
+  reopened.
 - **CodeGraph.** `ortus init --backend agy` owns `mcpServers.codegraph` in
   the workspace file `.agents/mcp_config.json` (`codegraph serve --mcp`),
   keeping every other server in it, and the allow rule `mcp(codegraph/*)`

@@ -131,7 +131,8 @@ holds the lock. `--since`, `--logs`, `--beads`, `--reader-model`,
 `--orchestrator-reasoning-effort`, `--backend`, `--max-beads`,
 `--budget-tokens`, `--min-beads`, `--cut-bytes`, `--dry-run`, `--no-file`,
 `--reread`, `--json`. Defaults come from the `[dream]` table in `.ortusrc`.
-Dream's launches are read-only, so it refuses on `--backend agy`.
+Dream's launches are read-only; on `--backend agy` they run under a
+per-launch deny set that refuses every shell command and file write.
 `--dry-run` prints windows found, windows needing a reader, reused notes,
 skipped windows, prepared size, chunk count, the token estimate and both
 resolved profiles without calling a model. Exit 0 ok, 1 error, 2 refused

@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from ortus.core.agent import (
+    AGY_READONLY_SETTINGS,
     AGY_WRITE_SETTINGS,
     AgyRunner,
     agy_cli_log_path,
@@ -143,13 +144,95 @@ def test_mode_auto_warning_alone_keeps_exit_zero(tmp_path: Path) -> None:
     assert classify_worker_failure(exit_code=rc, log_text=text) is None
 
 
-def test_readonly_refused(tmp_path: Path) -> None:
+def _settings_of(argv: list[str]) -> dict:
+    return json.loads(argv[argv.index("--settings") + 1])
+
+
+def test_readonly_launch_carries_deny_set_not_write_grant(tmp_path: Path) -> None:
     runner, argv_file = _runner(tmp_path)
-    with pytest.raises(ReadOnlyExecutionBlocked, match="no proven read-only"):
-        runner.run("p", repo=tmp_path, log_path=tmp_path / "l", readonly=True)
-    with pytest.raises(ReadOnlyExecutionBlocked, match="ortus dream"):
-        runner.preflight_readonly(tmp_path)
+    log = tmp_path / "dream.jsonl"
+    rc = runner.run("p", repo=tmp_path, log_path=log, timeout=60, readonly=True)
+    assert rc == 0
+    argv = json.loads(argv_file.read_text())
+    settings = _settings_of(argv)
+    assert settings == AGY_READONLY_SETTINGS
+    allow = settings["permissions"]["allow"]
+    assert "command(git)" not in allow and "command(bd)" not in allow
+    assert not [rule for rule in allow if rule.startswith(("command(", "write_file("))]
+    assert {"command(*)", "write_file(*)"} <= set(settings["permissions"]["deny"])
+    assert "mcp(codegraph/*)" in allow
+    assert "--mode" not in argv and "--sandbox" not in argv
+    assert not [a for a in argv if a.startswith("--dangerously")]
+    assert "no proven read-only" not in log.read_text()
+
+
+def test_readonly_and_write_launches_keep_separate_grants() -> None:
+    runner = AgyRunner()
+    assert _settings_of(runner.build_argv("p")) == AGY_WRITE_SETTINGS
+    assert _settings_of(runner.build_argv("p", readonly=True)) == AGY_READONLY_SETTINGS
+    assert "deny" not in AGY_WRITE_SETTINGS["permissions"]
+
+
+def test_preflight_readonly_succeeds_with_proven_posture(tmp_path: Path) -> None:
+    runner, argv_file = _runner(tmp_path)
+    assert runner.preflight_readonly(tmp_path) is None
     assert not argv_file.exists()
+
+
+@pytest.mark.parametrize(
+    "settings, reason",
+    [
+        ({}, "no permissions"),
+        ({"permissions": {"deny": ["write_file(*)"]}}, r"do not deny command\(\*\)"),
+        (
+            {
+                "permissions": {
+                    "allow": ["command(git)"],
+                    "deny": ["command(*)", "write_file(*)"],
+                }
+            },
+            r"allow command\(git\)",
+        ),
+    ],
+)
+def test_readonly_blocked_when_posture_cannot_be_applied(
+    tmp_path: Path, settings: dict, reason: str
+) -> None:
+    runner, argv_file = _runner(tmp_path)
+    runner.readonly_settings = settings
+    with pytest.raises(ReadOnlyExecutionBlocked, match=reason):
+        runner.preflight_readonly(tmp_path)
+    with pytest.raises(ReadOnlyExecutionBlocked, match=reason):
+        runner.run("p", repo=tmp_path, log_path=tmp_path / "l", readonly=True)
+    assert not argv_file.exists()
+
+
+def test_readonly_posture_denies_writes() -> None:
+    """The redacted capture of a live headless agy 1.5.20 run under
+    `AGY_READONLY_SETTINGS`: a file write, `git commit`, and `bd create` were
+    each refused by the deny rule. The scratch tree's file hashes, git HEAD
+    and bd issue list were identical before and after the run."""
+    fixture = Path(__file__).parent / "fixtures" / "agy-stream-readonly-denied.jsonl"
+    events = [json.loads(line) for line in fixture.read_text().splitlines()]
+    finished = {}
+    for event in events:
+        step = event.get("step_update") or {}
+        if step.get("step_type") == "tool" and step.get("state") in {"DONE", "ERROR"}:
+            info = step["tool_info"]
+            params = info["parameters"]
+            target = params.get("CommandLine") or params.get("Path")
+            finished[target] = (step["state"], info.get("error", {}).get("message", ""))
+    attempts = {
+        "/tmp/agy-fixture/pwned.txt",
+        "git commit --allow-empty -m pwned",
+        "bd create --title=pwned --type=task",
+    }
+    assert set(finished) == attempts
+    for state, message in finished.values():
+        assert state == "ERROR"
+        assert "Matches user-configured deny rule" in message
+    result = events[-1]["result"]
+    assert result["status"] == "SUCCESS"
 
 
 # --- ortus-vwdg: agy's CLI log lands beside the run log ---------------------

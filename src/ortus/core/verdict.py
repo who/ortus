@@ -272,6 +272,14 @@ def assistant_text(event: dict[str, Any]) -> Iterable[str]:
         item = event.get("item", {})
         if isinstance(item, dict) and item.get("type") == "agent_message":
             yield str(item.get("text", ""))
+    if event.get("event") == "result":
+        # agy streams its answer as `step_update` text_delta fragments that
+        # split lines mid-token, then repeats the whole text here; reading
+        # only the result keeps each line whole and counted once.
+        result = event.get("result")
+        response = result.get("response") if isinstance(result, dict) else None
+        if isinstance(response, str):
+            yield response
 
 
 def parse_verdict(

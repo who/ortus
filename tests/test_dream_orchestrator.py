@@ -429,3 +429,34 @@ def test_cli_runs_orchestrator_and_validation_then_writes_the_report(
     inputs = list((root / INPUTS_DIR).glob("orchestrator-*.md"))
     assert len(inputs) == 1
     assert inputs[0].read_text().count("[reader-notes bead=") == 2
+
+
+def test_parse_answer_agy_result_response_and_usage(tmp_path: Path) -> None:
+    from tests.test_dream_readers import agy_answer
+
+    log = tmp_path / "orchestrator.jsonl"
+    log.write_text(
+        agy_answer(_line("PROPOSAL", PROPOSAL), _line("FOLLOWUP", FOLLOWUP)),
+        encoding="utf-8",
+    )
+
+    parsed = parse_answer(log)
+
+    assert [p.key for p in parsed.proposals] == [PROPOSAL["key"]]
+    assert parsed.followups[0].title == FOLLOWUP["title"]
+    assert parsed.invalid_lines == 0
+    assert parsed.usage == {
+        "input_tokens": 2371,
+        "cache_read_input_tokens": 12937,
+        "output_tokens": 121,
+        "reasoning_tokens": 90,
+    }
+    assert parsed.cost_usd is None
+
+
+def test_parse_answer_claude_shape_still_carries_cost(tmp_path: Path) -> None:
+    log = tmp_path / "orchestrator.jsonl"
+    log.write_text(_answer(_line("PROPOSAL", PROPOSAL)), encoding="utf-8")
+    parsed = parse_answer(log)
+    assert len(parsed.proposals) == 1
+    assert parsed.cost_usd == 0.5

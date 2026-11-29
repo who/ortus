@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Protocol
 
 from ortus.core import output
+from ortus.core.cost import event_facts
 from ortus.core.dream_transcripts import (
     CACHE_DIR,
     BeadWindow,
@@ -63,6 +64,10 @@ CONTEXT_WINDOW_TOKENS = {
     "claude-haiku-4-5": 200_000,
     "claude-sonnet": 1_000_000,
     "claude-opus": 1_000_000,
+    # Unified input+output limit from Google's Gemini 4 Neon model page
+    # (aistudio.google.com/docs/models/gemini-4-neon, November 2026).
+    "gemini-4-neon": 1_048_576,
+    "gemini-4-neon-high": 1_048_576,
 }
 
 
@@ -312,6 +317,46 @@ def _events(log_path: Path) -> Iterable[dict[str, Any]]:
                 yield event
 
 
+def is_result_event(event: dict[str, Any]) -> bool:
+    """The closing event carrying usage: Claude's ``type`` or agy's ``event``."""
+
+    return event.get("type") == "result" or event.get("event") == "result"
+
+
+def result_usage(
+    result: dict[str, Any] | None,
+) -> tuple[dict[str, Any] | None, float | None]:
+    """Token usage and dollar cost from one call's closing result event.
+
+    An agy result maps through the grind cost decoder (`event_facts`), so
+    ``input_tokens`` is the uncached bucket, ``cache_read_tokens`` the cached
+    one and ``thinking_tokens`` reasoning. agy reports no dollar cost, which
+    leaves ``cost_usd`` None rather than failing the call.
+    """
+
+    if result is None:
+        return None, None
+    if result.get("event") == "result":
+        facts = event_facts(result)
+        buckets = facts.usage if facts is not None else None
+        if buckets is None:
+            return None, None
+        mapped = {
+            "input_tokens": buckets.uncached_input_tokens,
+            "cache_read_input_tokens": buckets.cached_input_tokens,
+            "output_tokens": buckets.output_tokens,
+            "reasoning_tokens": buckets.reasoning_tokens,
+        }
+        usage = {name: value for name, value in mapped.items() if value is not None}
+        return usage or None, None
+    usage = result.get("usage")
+    cost = result.get("total_cost_usd")
+    return (
+        usage if isinstance(usage, dict) else None,
+        float(cost) if isinstance(cost, (int, float)) else None,
+    )
+
+
 def parse_answer(log_path: Path) -> ParsedAnswer:
     """Notes, the summary line and usage from one reader call's log."""
 
@@ -320,7 +365,7 @@ def parse_answer(log_path: Path) -> ParsedAnswer:
     invalid = 0
     result: dict[str, Any] | None = None
     for event in _events(log_path):
-        if event.get("type") == "result":
+        if is_result_event(event):
             result = event
         for text in assistant_text(event):
             for line in text.splitlines():
@@ -346,15 +391,14 @@ def parse_answer(log_path: Path) -> ParsedAnswer:
         error = "no ORTUS_DREAM_WINDOW line"
     elif len(windows) > 1:
         error = f"{len(windows)} ORTUS_DREAM_WINDOW lines"
-    usage = result.get("usage") if result is not None else None
-    cost = result.get("total_cost_usd") if result is not None else None
+    usage, cost = result_usage(result)
     return ParsedAnswer(
         notes=tuple(notes),
         window=windows[0] if len(windows) == 1 else None,
         invalid_notes=invalid,
         error=error,
-        usage=usage if isinstance(usage, dict) else None,
-        cost_usd=float(cost) if isinstance(cost, (int, float)) else None,
+        usage=usage,
+        cost_usd=cost,
     )
 
 

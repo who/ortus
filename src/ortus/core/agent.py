@@ -326,10 +326,47 @@ AGY_DENIAL_MARKER = (
     "allow rule under permissions.allow or run it interactively"
 )
 _AGY_DENIAL_NOTICE = "jetski: no output produced"
-_AGY_READONLY_REFUSAL = (
-    "agy has no proven read-only posture yet; run read-only phases "
-    "(ortus dream) on claude"
-)
+#: The per-launch grant of a read-only launch (Dream readers and orchestrator).
+#: Deny outranks Ask and Allow in agy's permission engine, so every shell
+#: command (`git`, `bd`, a redirect) and every file write is refused outright,
+#: inside the terminal sandbox or out. Workspace reads stay at agy's default
+#: (allowed), which is where a reader's input file lives, and the CodeGraph
+#: server keeps its allow rule. A live headless run on agy 1.5.20 denied a
+#: file write, `git commit`, and `bd create` under exactly this object and left
+#: the scratch tree unchanged (tests/fixtures/agy-stream-readonly-denied.jsonl).
+AGY_READONLY_SETTINGS: dict[str, Any] = {
+    "permissions": {
+        "allow": ["mcp(codegraph/*)"],
+        "deny": ["command(*)", "write_file(*)"],
+    }
+}
+_AGY_READONLY_REQUIRED_DENY = frozenset({"command(*)", "write_file(*)"})
+
+
+def agy_readonly_posture_error(settings: Any) -> str | None:
+    """Why ``settings`` is not the proven read-only grant, or None when it is.
+
+    The posture holds only while both blanket deny rules are present and the
+    allow list grants no command or file write that could reopen a hole.
+    """
+
+    permissions = settings.get("permissions") if isinstance(settings, dict) else None
+    if not isinstance(permissions, dict):
+        return "agy read-only settings carry no permissions object"
+    deny = permissions.get("deny")
+    deny_rules = set(deny) if isinstance(deny, list) else set()
+    missing = sorted(_AGY_READONLY_REQUIRED_DENY - deny_rules)
+    if missing:
+        return f"agy read-only settings do not deny {', '.join(missing)}"
+    allow = permissions.get("allow") or []
+    opened = sorted(
+        str(rule)
+        for rule in (allow if isinstance(allow, list) else [allow])
+        if str(rule).startswith(("command(", "write_file("))
+    )
+    if opened:
+        return f"agy read-only settings allow {', '.join(opened)}"
+    return None
 
 
 #: Prefix of agy's own CLI log beside the run log. Never `grind-`, so the
@@ -394,6 +431,9 @@ class AgyRunner:
     settings: dict[str, Any] = field(
         default_factory=lambda: json.loads(json.dumps(AGY_WRITE_SETTINGS))
     )
+    readonly_settings: dict[str, Any] = field(
+        default_factory=lambda: json.loads(json.dumps(AGY_READONLY_SETTINGS))
+    )
 
     def configure_codegraph(self, capability: CodeGraphCapability | None) -> None:
         """Store the outer probe result; agy needs no per-launch wiring.
@@ -416,8 +456,10 @@ class AgyRunner:
     ) -> list[str]:
         # `fast` has no agy equivalent and `resume` stays a fresh context.
         # Never `--mode` (unavailable on the account) and never a permission
-        # bypass: the allow list in `--settings` is the whole grant.
-        model = (profile.model if profile is not None else None) or AGY_DEFAULT_MODEL
+        # bypass: the allow list in `--settings` is the whole grant. A
+        # read-only launch swaps in the deny set instead of the write grant.
+        settings = self.readonly_settings if readonly else self.settings
+        model =(profile.model if profile is not None else None) or AGY_DEFAULT_MODEL
         effort = (
             profile.reasoning_effort if profile is not None else None
         ) or AGY_DEFAULT_EFFORT
@@ -432,7 +474,7 @@ class AgyRunner:
             "--output-format",
             "stream-json",
             "--settings",
-            json.dumps(self.settings, separators=(",", ":")),
+            json.dumps(settings, separators=(",", ":")),
         ]
         if log_file is not None:
             argv.extend(["--log-file", str(log_file)])
@@ -458,17 +500,20 @@ class AgyRunner:
     ) -> int:
         """Spawn agy, tee output to log_path, and fail a soft-denied launch."""
         if readonly:
-            raise ReadOnlyExecutionBlocked(_AGY_READONLY_REFUSAL)
+            self.preflight_readonly(repo)
         agy_log = agy_cli_log_path(log_path)
         agy_log.parent.mkdir(parents=True, exist_ok=True)
         argv = self.build_argv(
             prompt,
             fast=fast,
             profile=profile,
+            readonly=readonly,
             resume=resume,
             timeout=timeout,
             log_file=agy_log,
         )
+        if readonly:
+            argv = self._readonly_argv(argv, repo)
         try:
             start = log_path.stat().st_size
         except OSError:
@@ -498,12 +543,26 @@ class AgyRunner:
         return 1
 
     def _readonly_argv(self, argv: list[str], repo: Path) -> list[str]:
-        """agy has no read-only posture Ortus has proven; refuse it."""
-        raise ReadOnlyExecutionBlocked(_AGY_READONLY_REFUSAL)
+        """The deny set already rides in ``--settings``; add no outer wrapper.
+
+        Wrapping agy in the Claude-oriented read-only root would also make its
+        ``--log-file`` and session state unwritable, the failure Codex and
+        Grok already documented. ``--sandbox`` is not added: the live proof
+        showed the deny rules alone refuse every write.
+        """
+
+        return argv
 
     def preflight_readonly(self, repo: Path, *, timeout: float = 60.0) -> None:
-        """Refuse up front so a read-only phase never dispatches on agy."""
-        raise ReadOnlyExecutionBlocked(_AGY_READONLY_REFUSAL)
+        """Check the read-only grant before a read-only phase dispatches.
+
+        Nothing is launched: the posture is the per-launch settings object, so
+        the probe is whether that object is still the proven deny set.
+        """
+
+        problem = agy_readonly_posture_error(self.readonly_settings)
+        if problem is not None:
+            raise ReadOnlyExecutionBlocked(problem)
 
 
 #: The environment variable opencode parses as a JSON object and merges over
