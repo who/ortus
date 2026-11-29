@@ -52,7 +52,12 @@ from ortus.core.agy_backend import (
     probe_agy_signed_in,
 )
 from ortus.core.claude import ClaudeRunner, ReadOnlyExecutionBlocked
-from ortus.core.codegraph import CodeGraphMode, agy_mcp_registration_gap
+from ortus.core.codegraph import (
+    CodeGraphAdapter,
+    CodeGraphHealth,
+    CodeGraphMode,
+    agy_mcp_registration_gap,
+)
 from ortus.core.config import (
     DEFAULT_CODEGRAPH_MODE,
     DEFAULT_VERIFICATION_MODE,
@@ -1161,6 +1166,11 @@ def _claude_mcp_registered(repo: Path) -> bool:
     return False
 
 
+def codegraph_health_check(repo: Path, mode: CodeGraphMode) -> CodeGraphHealth:
+    """The probe's status, query, and node health check; the seam tests replace."""
+    return CodeGraphAdapter().health_check(repo, mode)
+
+
 def check_codegraph(repo: Path, backend: str = "claude") -> CheckResult:
     """Report CodeGraph as a first-class prerequisite.
 
@@ -1174,6 +1184,11 @@ def check_codegraph(repo: Path, backend: str = "claude") -> CheckResult:
     server, and the phase handshake — which does prove it, from inside the
     agent — is what enforces it at run time. opencode's is reported the same
     way here; its own `opencode mcp` row is the strict one.
+
+    Once the CLI, index, and required registration are in place, the row runs
+    the probe's health check and reports its outcome: a pass, a pass with a
+    warning for an index with no symbols, or a failure naming the step. A
+    failure fails the row under `required` and is the fallback under `auto`.
     """
     name = "codegraph"
     try:
@@ -1244,7 +1259,11 @@ def check_codegraph(repo: Path, backend: str = "claude") -> CheckResult:
         f"index={'present' if index else 'missing'}; MCP={registration}"
     )
     if not missing:
-        return CheckResult(name, True, detail)
+        health = codegraph_health_check(repo, mode)
+        detail = f"{detail}; {health.describe()}"
+        if health.ok:
+            return CheckResult(name, True, detail)
+        missing.append(f"CodeGraph {health.describe()}")
     joined = "; ".join(missing)
     if mode is CodeGraphMode.REQUIRED:
         return CheckResult(name, False, f"{detail} — required but unavailable: {joined}")

@@ -1,8 +1,8 @@
 """Hermetic tests for the live CodeGraph handshake gate.
 
-Host capability is one MCP tools/call inside the required probe. Implementation
-handshake is a live tool_result observed on the tee before grind judges bd
-status. Codex no longer launches a separate handshake agent to scrape a log.
+Host capability is the probe's status, query, and codegraph_node health check.
+Implementation handshake is a live, non-empty tool_result observed on the tee
+before grind judges bd status. Codex no longer launches a separate handshake agent to scrape a log.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from ortus.core.agent import CodexRunner
 from ortus.core.agy_backend import AGY_MCP_CONFIG_FILE
 from ortus.core.codegraph import (
     CodeGraphAdapter,
+    CodeGraphHealth,
     CodeGraphMode,
     CodeGraphProbe,
     CodeGraphSync,
@@ -278,17 +279,22 @@ def _register_agy(repo: Path, entry: dict | None = None) -> None:
 
 
 class _NoMcpAdapter(CodeGraphAdapter):
+    def health_check(self, *args: object, **kwargs: object) -> CodeGraphHealth:
+        raise AssertionError("a missing agy registration must refuse before the health check")
+
     def mcp_tools_call(self, *args: object, **kwargs: object) -> object:
         raise AssertionError("a missing agy registration must refuse before any MCP call")
 
 
 class _RecordingMcpAdapter(CodeGraphAdapter):
     def __init__(self) -> None:
-        self.calls: list[str] = []
+        self.calls: list[CodeGraphMode] = []
 
-    def mcp_tools_call(self, repo: Path, query: str, **kwargs: object) -> dict:
-        self.calls.append(query)
-        return {"content": [{"type": "text", "text": "ok"}]}
+    def health_check(
+        self, repo: Path, mode: CodeGraphMode, **kwargs: object
+    ) -> CodeGraphHealth:
+        self.calls.append(mode)
+        return CodeGraphHealth(True, symbol="sym", file="pkg/mod.py")
 
 
 def test_agy_required_codegraph_passes_with_index_cli_and_registration(
@@ -301,8 +307,8 @@ def test_agy_required_codegraph_passes_with_index_cli_and_registration(
     assert probe.available is True
     assert probe.reason is None
     assert probe.capability is None
-    # The outer stdio tools/call handshake still runs for agy.
-    assert len(adapter.calls) == 1
+    # The outer health check still runs for agy.
+    assert adapter.calls == [CodeGraphMode.REQUIRED]
 
 
 def test_agy_required_codegraph_refuses_naming_the_file_when_missing(
@@ -516,3 +522,101 @@ def test_grind_required_refresh_sync_failure_refuses_the_window(
     assert "CodeGraphrequiredbut" in combined
     assert "".join(str(sync.detail).split()) in combined
     assert "workerwasnotlaunched" in combined
+
+
+def _claude_codegraph_call(path: Path, tool: str, arguments: dict, content: str) -> None:
+    """One Claude stream-json CodeGraph tool_use and its tool_result."""
+    with path.open("a") as fh:
+        fh.write(
+            json.dumps(
+                {
+                    "type": "assistant",
+                    "message": {
+                        "content": [
+                            {
+                                "type": "tool_use",
+                                "id": tool,
+                                "name": f"mcp__codegraph__{tool}",
+                                "input": arguments,
+                            }
+                        ]
+                    },
+                }
+            )
+            + "\n"
+            + json.dumps(
+                {
+                    "type": "user",
+                    "message": {
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": tool,
+                                "content": [{"type": "text", "text": content}],
+                            }
+                        ]
+                    },
+                }
+            )
+            + "\n"
+        )
+
+
+def test_claude_required_handshake_rejects_only_empty_results(tmp_path: Path) -> None:
+    """AC-4: a Claude worker whose CodeGraph replies were all empty fails the handshake."""
+    from ortus.core.codegraph import CodeGraphPhase, parse_transcript
+
+    probe = _available_probe(CodeGraphMode.REQUIRED)
+    empty = tmp_path / "claude-empty.jsonl"
+    _claude_codegraph_call(
+        empty,
+        "codegraph_explore",
+        {"query": "orient to this repository"},
+        'No relevant code found for "orient to this repository"',
+    )
+    summary = parse_transcript(empty, phase=CodeGraphPhase.IMPLEMENTATION, probe=probe)
+    assert summary.capability_observed and not summary.handshake_observed
+    with pytest.raises(CodeGraphUnavailable, match="was empty"):
+        require_handshake(summary)
+
+
+def test_claude_required_handshake_accepts_a_non_empty_node_result(
+    tmp_path: Path,
+) -> None:
+    from ortus.core.codegraph import CodeGraphPhase, parse_transcript
+
+    probe = _available_probe(CodeGraphMode.REQUIRED)
+    transcript = tmp_path / "claude-node.jsonl"
+    _claude_codegraph_call(
+        transcript,
+        "codegraph_explore",
+        {"query": "orient"},
+        'No relevant code found for "orient"',
+    )
+    _claude_codegraph_call(
+        transcript,
+        "codegraph_node",
+        {"symbol": "make_widget", "file": "pkg/widgets.py"},
+        "**make_widget** (function)\n**Location:** pkg/widgets.py:3",
+    )
+    summary = parse_transcript(
+        transcript, phase=CodeGraphPhase.IMPLEMENTATION, probe=probe
+    )
+    assert [event.hit for event in summary.events] == [False, True]
+    assert summary.handshake_observed
+    require_handshake(summary)
+
+
+def test_auto_handshake_tolerates_empty_results(tmp_path: Path) -> None:
+    from ortus.core.codegraph import CodeGraphPhase, parse_transcript
+
+    transcript = tmp_path / "claude-auto.jsonl"
+    _claude_codegraph_call(
+        transcript, "codegraph_explore", {"query": "x"}, "No relevant code found"
+    )
+    summary = parse_transcript(
+        transcript,
+        phase=CodeGraphPhase.IMPLEMENTATION,
+        probe=_available_probe(CodeGraphMode.AUTO),
+    )
+    require_handshake(summary)

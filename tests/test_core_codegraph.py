@@ -7,9 +7,10 @@ import pytest
 
 from ortus.core.agent import make_runner
 from ortus.core.codegraph import (
+    HEALTH_NO_SYMBOLS,
     MAX_LABEL,
-    MCP_ORIENT_QUERY,
     CodeGraphAdapter,
+    CodeGraphHealth,
     CodeGraphMode,
     CodeGraphPhase,
     CodeGraphProbe,
@@ -28,6 +29,11 @@ def _available(mode: CodeGraphMode = CodeGraphMode.AUTO) -> CodeGraphProbe:
     return CodeGraphProbe(mode, True, True, True)
 
 
+def _healthy(self: CodeGraphAdapter, *args: object, **kwargs: object) -> CodeGraphHealth:
+    """A passing health check, for probe tests about something else."""
+    return CodeGraphHealth(True, symbol="sym", file="pkg/mod.py")
+
+
 def test_probe_modes_and_required_diagnostic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     adapter = CodeGraphAdapter()
     off = adapter.probe(tmp_path, CodeGraphMode.OFF)
@@ -43,9 +49,7 @@ def test_codex_probe_produces_the_child_registration(
 ) -> None:
     (tmp_path / ".codegraph").mkdir()
     monkeypatch.setattr("ortus.core.codegraph._codegraph_binary", lambda: "/bin/codegraph")
-    monkeypatch.setattr(
-        CodeGraphAdapter, "mcp_tools_call", lambda self, *a, **k: {"content": []}
-    )
+    monkeypatch.setattr(CodeGraphAdapter, "health_check", _healthy)
     probe = CodeGraphAdapter().probe(tmp_path, CodeGraphMode.AUTO, backend="codex")
     assert probe.available
     assert probe.capability is not None
@@ -59,9 +63,7 @@ def test_probe_local_takes_the_opencode_registration_path(
     """`local` is opencode under its older name: file-backed registration, nothing injected."""
     (tmp_path / ".codegraph").mkdir()
     monkeypatch.setattr("ortus.core.codegraph._codegraph_binary", lambda: "/bin/codegraph")
-    monkeypatch.setattr(
-        CodeGraphAdapter, "mcp_tools_call", lambda self, *a, **k: {"content": []}
-    )
+    monkeypatch.setattr(CodeGraphAdapter, "health_check", _healthy)
     adapter = CodeGraphAdapter()
     unregistered = adapter.probe(tmp_path, CodeGraphMode.AUTO, backend="local")
     assert unregistered == adapter.probe(tmp_path, CodeGraphMode.AUTO, backend="opencode")
@@ -86,9 +88,7 @@ def test_grok_probe_is_cli_and_index_not_injected_capability(
 ) -> None:
     (tmp_path / ".codegraph").mkdir()
     monkeypatch.setattr("ortus.core.codegraph._codegraph_binary", lambda: "/bin/codegraph")
-    monkeypatch.setattr(
-        CodeGraphAdapter, "mcp_tools_call", lambda self, *a, **k: {"content": []}
-    )
+    monkeypatch.setattr(CodeGraphAdapter, "health_check", _healthy)
     probe = CodeGraphAdapter().probe(tmp_path, CodeGraphMode.AUTO, backend="grok")
     assert probe.available
     assert probe.capability is None
@@ -204,9 +204,7 @@ def test_grok_required_launch_carries_the_trust_that_starts_the_server(
         'args = ["serve", "--mcp"]\nenabled = true\n'
     )
     monkeypatch.setattr("ortus.core.codegraph._codegraph_binary", lambda: "/bin/codegraph")
-    monkeypatch.setattr(
-        CodeGraphAdapter, "mcp_tools_call", lambda self, *a, **k: {"content": []}
-    )
+    monkeypatch.setattr(CodeGraphAdapter, "health_check", _healthy)
     probe = CodeGraphAdapter().probe(tmp_path, CodeGraphMode.REQUIRED, backend="grok")
     assert probe.available and probe.capability is None
 
@@ -385,6 +383,35 @@ for raw in sys.stdin:
 """
 
 
+_FAKE_MCP_NODE = """#!/usr/bin/env python3
+import json
+import sys
+
+for raw in sys.stdin:
+    message = json.loads(raw)
+    method = message.get("method")
+    if method == "initialize":
+        reply = {"jsonrpc": "2.0", "id": message["id"], "result": {}}
+    elif method == "tools/call":
+        params = message.get("params") or {}
+        args = params.get("arguments") or {}
+        text = f"{args.get('symbol')}@{args.get('file')}"
+        if params.get("name") != "codegraph_node":
+            text = "wrong tool"
+        reply = {
+            "jsonrpc": "2.0",
+            "id": message["id"],
+            "result": {"content": [{"type": "text", "text": text}]},
+        }
+    else:
+        continue
+    sys.stdout.write(json.dumps(reply) + "\\n")
+    sys.stdout.flush()
+    if method == "tools/call":
+        break
+"""
+
+
 def _write_exec(path: Path, source: str) -> Path:
     path.write_text(source)
     path.chmod(0o755)
@@ -394,7 +421,7 @@ def _write_exec(path: Path, source: str) -> Path:
 def test_mcp_tools_call_returns_explore_result(tmp_path: Path) -> None:
     server = _write_exec(tmp_path / "fake-mcp", _FAKE_MCP)
     result = CodeGraphAdapter().mcp_tools_call(
-        tmp_path, MCP_ORIENT_QUERY, command=str(server), args=()
+        tmp_path, "CodeGraphAdapter probe", command=str(server), args=()
     )
     assert result["content"][0]["text"] == "ok"
 
@@ -403,58 +430,313 @@ def test_mcp_tools_call_raises_on_rpc_error(tmp_path: Path) -> None:
     server = _write_exec(tmp_path / "fake-mcp-error", _FAKE_MCP_ERROR)
     with pytest.raises(CodeGraphRpcError, match="tools/call failed"):
         CodeGraphAdapter().mcp_tools_call(
-            tmp_path, MCP_ORIENT_QUERY, command=str(server), args=()
+            tmp_path, "CodeGraphAdapter probe", command=str(server), args=()
         )
 
 
-def test_required_probe_performs_mcp_tools_call(
+def test_probe_runs_the_health_check_not_an_orientation_query(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """AC-1: the probe no longer sends "orient to this repository"."""
     (tmp_path / ".codegraph").mkdir()
     monkeypatch.setattr("ortus.core.codegraph._codegraph_binary", lambda: "/bin/codegraph")
-    calls: list[str] = []
+    checks: list[CodeGraphMode] = []
 
-    def _fake_mcp(self: CodeGraphAdapter, repo: Path, query: str, **kwargs: object) -> dict:
-        calls.append(query)
-        return {"content": [{"type": "text", "text": "ok"}]}
+    def _check(self: CodeGraphAdapter, repo: Path, mode: CodeGraphMode, **kwargs: object):
+        checks.append(mode)
+        return CodeGraphHealth(True, symbol="sym", file="pkg/mod.py")
 
-    monkeypatch.setattr(CodeGraphAdapter, "mcp_tools_call", _fake_mcp)
+    def _no_explore(self: CodeGraphAdapter, *args: object, **kwargs: object) -> dict:
+        raise AssertionError("the probe must not send an explore orientation query")
+
+    monkeypatch.setattr(CodeGraphAdapter, "health_check", _check)
+    monkeypatch.setattr(CodeGraphAdapter, "mcp_tools_call", _no_explore)
     probe = CodeGraphAdapter().probe(tmp_path, CodeGraphMode.REQUIRED)
     assert probe.available
-    assert calls == [MCP_ORIENT_QUERY]
+    assert checks == [CodeGraphMode.REQUIRED]
+    import ortus.core.codegraph as codegraph_mod
+
+    assert not hasattr(codegraph_mod, "MCP_ORIENT_QUERY")
 
 
-def test_required_probe_mcp_tools_call_fails_when_rpc_fails(
+def test_required_probe_health_failure_names_the_step(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     (tmp_path / ".codegraph").mkdir()
     monkeypatch.setattr("ortus.core.codegraph._codegraph_binary", lambda: "/bin/codegraph")
-
-    def _boom(self: CodeGraphAdapter, *args: object, **kwargs: object) -> dict:
-        raise CodeGraphRpcError("server unavailable")
-
-    monkeypatch.setattr(CodeGraphAdapter, "mcp_tools_call", _boom)
-    with pytest.raises(CodeGraphUnavailable, match="MCP tools/call failed"):
+    monkeypatch.setattr(
+        CodeGraphAdapter,
+        "health_check",
+        lambda self, *a, **k: CodeGraphHealth(False, "node", "server unavailable"),
+    )
+    with pytest.raises(CodeGraphUnavailable, match="failed at step node: server unavailable"):
         CodeGraphAdapter().probe(tmp_path, CodeGraphMode.REQUIRED)
 
 
-def test_auto_probe_mcp_failure_degrades(
+def test_auto_probe_health_failure_degrades(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     (tmp_path / ".codegraph").mkdir()
     monkeypatch.setattr("ortus.core.codegraph._codegraph_binary", lambda: "/bin/codegraph")
+    monkeypatch.setattr(
+        CodeGraphAdapter,
+        "health_check",
+        lambda self, *a, **k: CodeGraphHealth(False, "status", "exited 1"),
+    )
+    probe = CodeGraphAdapter().probe(tmp_path, CodeGraphMode.AUTO)
+    assert not probe.available
+    assert "health check failed at step status" in (probe.reason or "")
+
+
+def test_probe_zero_symbol_health_passes_with_a_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / ".codegraph").mkdir()
+    monkeypatch.setattr("ortus.core.codegraph._codegraph_binary", lambda: "/bin/codegraph")
+    monkeypatch.setattr(
+        CodeGraphAdapter,
+        "health_check",
+        lambda self, *a, **k: CodeGraphHealth(True, warning=HEALTH_NO_SYMBOLS),
+    )
+    probe = CodeGraphAdapter().probe(tmp_path, CodeGraphMode.REQUIRED)
+    assert probe.available
+    assert HEALTH_NO_SYMBOLS in capsys.readouterr().err
+
+
+# --- health_check(): sync, status --strict, query "", codegraph_node ----------
+
+_QUERY_JSON = json.dumps(
+    [
+        {
+            "node": {
+                "id": "function:1",
+                "kind": "function",
+                "name": "make_widget",
+                "filePath": "pkg/widgets.py",
+            },
+            "score": 1,
+        }
+    ],
+    indent=2,
+)
+
+
+def _health_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    sync: int = 0,
+    status: int = 0,
+    query_out: str = _QUERY_JSON + "\nResults truncated at 1; pass --limit to widen.\n",
+    query_rc: int = 0,
+) -> tuple[Path, Path]:
+    """A fake `codegraph` whose sync/status/query answer as told; returns (cli, argv log)."""
+    calls = tmp_path / "cli-calls.log"
+    out = tmp_path / "query-out.txt"
+    out.write_text(query_out)
+    cli = tmp_path / "bin" / "codegraph"
+    cli.parent.mkdir(parents=True, exist_ok=True)
+    cli.write_text(
+        "#!/bin/sh\n"
+        f'echo "$*" >> "{calls}"\n'
+        'case "$1" in\n'
+        f"  sync) exit {sync} ;;\n"
+        f"  status) echo '{{\"initialized\":true}}'; exit {status} ;;\n"
+        f'  query) cat "{out}"; exit {query_rc} ;;\n'
+        "esac\n"
+        "exit 2\n"
+    )
+    cli.chmod(0o755)
+    monkeypatch.setattr("ortus.core.codegraph._codegraph_binary", lambda: str(cli))
+    (tmp_path / ".codegraph").mkdir(exist_ok=True)
+    return cli, calls
+
+
+def _node_reply(text: str, *, is_error: bool = False):
+    calls: list[tuple[str, dict]] = []
+
+    def _mcp(self: CodeGraphAdapter, repo: Path, query: str, **kwargs: object) -> dict:
+        calls.append((str(kwargs.get("tool")), dict(kwargs.get("arguments") or {})))
+        reply: dict = {"content": [{"type": "text", "text": text}]}
+        if is_error:
+            reply["isError"] = True
+        return reply
+
+    return _mcp, calls
+
+
+def test_health_check_passes_on_a_healthy_repo_despite_a_truncation_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-2: refresh, strict status, wildcard query, then codegraph_node with name and file."""
+    _, calls = _health_cli(tmp_path, monkeypatch)
+    mcp, rpcs = _node_reply("**make_widget** (function)\n\n**Location:** pkg/widgets.py:3")
+    monkeypatch.setattr(CodeGraphAdapter, "mcp_tools_call", mcp)
+    health = CodeGraphAdapter().health_check(tmp_path, CodeGraphMode.REQUIRED)
+    assert health.ok, health.describe()
+    assert health.warning is None
+    assert (health.symbol, health.file) == ("make_widget", "pkg/widgets.py")
+    assert calls.read_text().splitlines() == [
+        "sync",
+        "status --strict --json",
+        "query  --limit 1 --json",
+    ]
+    assert rpcs == [
+        ("codegraph_node", {"symbol": "make_widget", "file": "pkg/widgets.py"})
+    ]
+
+
+def test_health_check_strict_status_failure_names_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, calls = _health_cli(tmp_path, monkeypatch, status=1)
+    mcp, rpcs = _node_reply("unused")
+    monkeypatch.setattr(CodeGraphAdapter, "mcp_tools_call", mcp)
+    health = CodeGraphAdapter().health_check(tmp_path, CodeGraphMode.REQUIRED)
+    assert not health.ok and health.failed_step == "status"
+    assert "status --strict" in (health.detail or "")
+    assert "query" not in calls.read_text() and rpcs == []
+
+
+def test_health_check_zero_symbol_repo_passes_with_a_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _health_cli(tmp_path, monkeypatch, query_out="[]\n")
+    mcp, rpcs = _node_reply("unused")
+    monkeypatch.setattr(CodeGraphAdapter, "mcp_tools_call", mcp)
+    health = CodeGraphAdapter().health_check(tmp_path, CodeGraphMode.REQUIRED)
+    assert health.ok
+    assert health.warning == HEALTH_NO_SYMBOLS
+    assert "no symbols to look up" in health.describe()
+    assert rpcs == []
+
+
+def test_health_check_codegraph_node_reply_missing_the_name_fails_at_node(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _health_cli(tmp_path, monkeypatch)
+    for mcp, _ in (
+        _node_reply("**other_symbol** (function)"),
+        _node_reply('Symbol "make_widget" not found in the codebase'),
+        _node_reply("make_widget", is_error=True),
+    ):
+        monkeypatch.setattr(CodeGraphAdapter, "mcp_tools_call", mcp)
+        health = CodeGraphAdapter().health_check(tmp_path, CodeGraphMode.REQUIRED)
+        assert not health.ok and health.failed_step == "node", health
+        assert "failed at step node" in health.describe()
+
+
+def test_health_check_codegraph_node_structured_reply_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _health_cli(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        CodeGraphAdapter,
+        "mcp_tools_call",
+        lambda self, *a, **k: {"structuredContent": {"node": {"name": "make_widget"}}},
+    )
+    assert CodeGraphAdapter().health_check(tmp_path, CodeGraphMode.REQUIRED).ok
+
+
+def test_health_check_codegraph_node_rpc_error_fails_at_node(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _health_cli(tmp_path, monkeypatch)
 
     def _boom(self: CodeGraphAdapter, *args: object, **kwargs: object) -> dict:
         raise CodeGraphRpcError("server unavailable")
 
     monkeypatch.setattr(CodeGraphAdapter, "mcp_tools_call", _boom)
-    probe = CodeGraphAdapter().probe(tmp_path, CodeGraphMode.AUTO)
-    assert not probe.available
-    assert "MCP tools/call failed" in (probe.reason or "")
+    health = CodeGraphAdapter().health_check(tmp_path, CodeGraphMode.AUTO)
+    assert not health.ok and health.failed_step == "node"
+    assert "server unavailable" in (health.detail or "")
 
 
-def test_opencode_flat_mcp_tool_counts_as_handshake(tmp_path: Path) -> None:
-    """opencode names an MCP tool `<server>_<tool>`; the captured call is the handshake."""
+def test_health_check_query_failures_name_query(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mcp, _ = _node_reply("unused")
+    for kwargs in (
+        {"query_rc": 1},
+        {"query_out": "not json at all\n"},
+        {"query_out": '[{"score": 1}]\n'},
+    ):
+        _health_cli(tmp_path, monkeypatch, **kwargs)
+        monkeypatch.setattr(CodeGraphAdapter, "mcp_tools_call", mcp)
+        health = CodeGraphAdapter().health_check(tmp_path, CodeGraphMode.REQUIRED)
+        assert not health.ok and health.failed_step == "query", (kwargs, health)
+
+
+def test_health_check_strict_failed_sync_is_fatal_only_under_required(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, calls = _health_cli(tmp_path, monkeypatch, sync=1)
+    mcp, _ = _node_reply("make_widget")
+    monkeypatch.setattr(CodeGraphAdapter, "mcp_tools_call", mcp)
+    required = CodeGraphAdapter().health_check(tmp_path, CodeGraphMode.REQUIRED)
+    assert not required.ok and required.failed_step == "sync"
+    assert calls.read_text().splitlines() == ["sync"]
+    auto = CodeGraphAdapter().health_check(tmp_path, CodeGraphMode.AUTO)
+    assert auto.ok
+    assert "codegraph sync" in (auto.warning or "")
+
+
+def test_health_check_skips_off_and_a_missing_index(tmp_path: Path) -> None:
+    off = CodeGraphAdapter().health_check(tmp_path, CodeGraphMode.OFF)
+    assert not off.ok and off.detail == "disabled by policy"
+    missing = CodeGraphAdapter().health_check(tmp_path, CodeGraphMode.AUTO)
+    assert not missing.ok and ".codegraph" in (missing.detail or "")
+
+
+def test_mcp_tools_call_invokes_codegraph_node_with_name_and_file(tmp_path: Path) -> None:
+    server = _write_exec(tmp_path / "fake-mcp-node", _FAKE_MCP_NODE)
+    result = CodeGraphAdapter().mcp_tools_call(
+        tmp_path,
+        "make_widget",
+        command=str(server),
+        args=(),
+        tool="codegraph_node",
+        arguments={"symbol": "make_widget", "file": "pkg/widgets.py"},
+    )
+    assert result["content"][0]["text"] == "make_widget@pkg/widgets.py"
+
+
+# --- _hit: empty-result text is a miss ----------------------------------------
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        'No relevant code found for "orient to this repository"',
+        [{"type": "text", "text": 'No relevant code found for "x"\n\nExplore matches...'}],
+        {"content": [{"type": "text", "text": "No relevant code found"}]},
+        json.dumps({"output": "No relevant code found for \"y\""}),
+        'Symbol "nope" not found in the codebase',
+        {"results": []},
+        "",
+        None,
+    ],
+)
+def test_hit_no_relevant_code_found_is_a_miss(result: object) -> None:
+    from ortus.core.codegraph import _hit
+
+    assert _hit(result) is False
+
+
+def test_hit_counts_real_results_even_when_source_quotes_the_miss_text() -> None:
+    from ortus.core.codegraph import _hit
+
+    assert _hit({"results": [{"symbol": "ok"}]}) is True
+    assert _hit("**make_widget** (function)") is True
+    quoting = '12\tMISS = "No relevant code found"\n'
+    assert _hit([{"type": "text", "text": quoting}]) is True
+
+
+def test_opencode_flat_mcp_tool_empty_result_fails_required_handshake(
+    tmp_path: Path,
+) -> None:
+    """opencode names an MCP tool `<server>_<tool>`; the call is captured, but its
+    "No relevant code found" results are misses, so the required handshake fails."""
     summary = parse_transcript(
         FIXTURES / "opencode-run-events.jsonl",
         phase=CodeGraphPhase.IMPLEMENTATION,
@@ -467,7 +749,10 @@ def test_opencode_flat_mcp_tool_counts_as_handshake(tmp_path: Path) -> None:
     ]
     assert [event.query for event in summary.events] == ["hello", "README hello"]
     assert all(event.success for event in summary.events)
-    require_handshake(summary)
+    assert [event.hit for event in summary.events] == [False, False]
+    assert not summary.handshake_observed
+    with pytest.raises(CodeGraphUnavailable, match="was empty"):
+        require_handshake(summary)
     journal = tmp_path / "journal.jsonl"
     append_normalized(journal, summary)
     normalized = journal.read_text()
@@ -527,8 +812,8 @@ def test_opencode_probe_requires_the_project_mcp_registration(
     rpcs: list[object] = []
     monkeypatch.setattr(
         CodeGraphAdapter,
-        "mcp_tools_call",
-        lambda self, *a, **k: rpcs.append(a) or {"content": []},
+        "health_check",
+        lambda self, *a, **k: rpcs.append(a) or _healthy(self),
     )
     adapter = CodeGraphAdapter()
     entry = {"type": "local", "command": ["codegraph", "serve", "--mcp"]}
@@ -584,9 +869,7 @@ def test_grok_probe_ignores_opencode_registration(
     """The opencode registration check is opencode's alone; grok is unchanged."""
     (tmp_path / ".codegraph").mkdir()
     monkeypatch.setattr("ortus.core.codegraph._codegraph_binary", lambda: "/bin/codegraph")
-    monkeypatch.setattr(
-        CodeGraphAdapter, "mcp_tools_call", lambda self, *a, **k: {"content": []}
-    )
+    monkeypatch.setattr(CodeGraphAdapter, "health_check", _healthy)
     (tmp_path / "opencode.json").write_text("{not json")
     for backend in ("grok", "claude", "codex"):
         probe = CodeGraphAdapter().probe(tmp_path, CodeGraphMode.REQUIRED, backend=backend)
@@ -594,8 +877,10 @@ def test_grok_probe_ignores_opencode_registration(
         assert probe.reason is None, backend
 
 
-def test_agy_call_mcp_tool_step_counts_as_handshake(tmp_path: Path) -> None:
-    """A real agy stream-json run: one `call_mcp_tool` step on the codegraph server."""
+def test_agy_call_mcp_tool_step_with_no_relevant_code_fails_required_handshake(
+    tmp_path: Path,
+) -> None:
+    """A real agy stream-json run: one `call_mcp_tool` step whose result was empty."""
     summary = parse_transcript(
         FIXTURES / "agy-stream-codegraph.jsonl",
         phase=CodeGraphPhase.IMPLEMENTATION,
@@ -606,11 +891,77 @@ def test_agy_call_mcp_tool_step_counts_as_handshake(tmp_path: Path) -> None:
     assert [event.tool for event in summary.events] == ["codegraph.codegraph_explore"]
     assert summary.events[0].query == "repository architecture entry points main modules"
     assert summary.events[0].success
-    assert summary.capability_observed
-    require_handshake(summary)
+    assert summary.events[0].hit is False
+    assert summary.capability_observed and not summary.handshake_observed
+    with pytest.raises(CodeGraphUnavailable, match="was empty"):
+        require_handshake(summary)
     journal = tmp_path / "journal.jsonl"
     append_normalized(journal, summary)
     assert "No relevant code found" not in journal.read_text()
+
+
+def _agy_node_step(state: str, output: object = None) -> str:
+    info: dict = {
+        "name": "call_mcp_tool",
+        "parameters": {
+            "Arguments": {"symbol": "make_widget", "file": "pkg/widgets.py"},
+            "ServerName": "codegraph",
+            "ToolName": "codegraph_node",
+        },
+    }
+    if output is not None:
+        info["output"] = output
+    return json.dumps(
+        {
+            "event": "step_update",
+            "step_update": {
+                "conversation_id": "c",
+                "step_index": 7,
+                "state": state,
+                "step_type": "tool",
+                "tool_name": "call_mcp_tool",
+                "tool_info": info,
+            },
+        }
+    )
+
+
+def test_agy_non_empty_codegraph_node_step_passes_required_handshake(
+    tmp_path: Path,
+) -> None:
+    transcript = tmp_path / "agy-node.jsonl"
+    transcript.write_text(
+        _agy_node_step("ACTIVE")
+        + "\n"
+        + _agy_node_step("DONE", "**make_widget** (function)\n**Location:** pkg/widgets.py:3")
+        + "\n"
+    )
+    summary = parse_transcript(
+        transcript,
+        phase=CodeGraphPhase.IMPLEMENTATION,
+        probe=_available(CodeGraphMode.REQUIRED),
+    )
+    assert [event.tool for event in summary.events] == ["codegraph.codegraph_node"]
+    assert summary.events[0].query == "make_widget"
+    assert summary.handshake_observed
+    require_handshake(summary)
+
+
+def test_agy_codegraph_node_not_found_step_fails_required_handshake(
+    tmp_path: Path,
+) -> None:
+    transcript = tmp_path / "agy-node-miss.jsonl"
+    transcript.write_text(
+        _agy_node_step("DONE", 'Symbol "make_widget" not found in the codebase') + "\n"
+    )
+    summary = parse_transcript(
+        transcript,
+        phase=CodeGraphPhase.IMPLEMENTATION,
+        probe=_available(CodeGraphMode.REQUIRED),
+    )
+    assert summary.capability_observed and not summary.handshake_observed
+    with pytest.raises(CodeGraphUnavailable, match="was empty"):
+        require_handshake(summary)
 
 
 def test_agy_stream_without_a_codegraph_step_fails_the_handshake() -> None:

@@ -13,6 +13,7 @@ from typer.testing import CliRunner
 from ortus.cli import app
 from ortus.commands import check as check_mod
 from ortus.core.agent_files import BLOCK_SCHEMAS, MANAGED_FILES, render_block
+from ortus.core.codegraph import HEALTH_NO_SYMBOLS, CodeGraphHealth, CodeGraphMode
 from ortus.core.local_backend import (
     LocalConfig,
     LocalServerError,
@@ -134,6 +135,23 @@ def _all_binaries_present(
         "run",
         _fake_bd_run(readiness_memory=readiness_memory, memory_text=memory_text),
     )
+    # The CodeGraph row's health check runs the real CLI and MCP server; a
+    # healthy repo states its outcome, as the sandbox smoke test does.
+    _codegraph_health(monkeypatch, CodeGraphHealth(True, symbol="sym", file="pkg/mod.py"))
+
+
+def _codegraph_health(
+    monkeypatch: pytest.MonkeyPatch, health: CodeGraphHealth
+) -> list[CodeGraphMode]:
+    """Replace the CodeGraph row's health-check seam; returns the modes it ran under."""
+    modes: list[CodeGraphMode] = []
+
+    def _check(repo: Path, mode: CodeGraphMode) -> CodeGraphHealth:
+        modes.append(mode)
+        return health
+
+    monkeypatch.setattr(check_mod, "codegraph_health_check", _check)
+    return modes
 
 
 def _fake_sandbox_ok(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -745,6 +763,74 @@ def test_codegraph_required_missing_cli_is_reported_distinctly(
     assert "index=present" in result.message
     assert check_mod.CODEGRAPH_INSTALL_HINT in result.message
     assert check_mod.CODEGRAPH_INDEX_HINT not in result.message
+
+
+@pytest.mark.codegraph_default
+def test_codegraph_row_reports_a_passing_health_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-5: the row runs the health check once prerequisites pass and reports it."""
+    repo = _healthy_repo(tmp_path)
+    _all_binaries_present(monkeypatch)
+    modes = _codegraph_health(
+        monkeypatch, CodeGraphHealth(True, symbol="make_widget", file="pkg/widgets.py")
+    )
+    result = check_mod.check_codegraph(repo, "claude")
+    assert result.ok, result.message
+    assert "health check passed (make_widget found in pkg/widgets.py)" in result.message
+    assert modes == [CodeGraphMode.REQUIRED]
+
+
+@pytest.mark.codegraph_default
+def test_codegraph_row_zero_symbols_passes_with_a_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _healthy_repo(tmp_path)
+    _all_binaries_present(monkeypatch)
+    _codegraph_health(monkeypatch, CodeGraphHealth(True, warning=HEALTH_NO_SYMBOLS))
+    result = check_mod.check_codegraph(repo, "claude")
+    assert result.ok, result.message
+    assert "passed with a warning: CodeGraph healthy, no symbols to look up" in result.message
+
+
+@pytest.mark.codegraph_default
+@pytest.mark.parametrize("step", ["status", "query", "node"])
+def test_codegraph_row_required_health_failure_names_the_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    repo = _healthy_repo(tmp_path)
+    _all_binaries_present(monkeypatch)
+    _fake_sandbox_ok(monkeypatch)
+    _codegraph_health(monkeypatch, CodeGraphHealth(False, step, "it broke"))
+    result = check_mod.check_codegraph(repo, "claude")
+    assert not result.ok
+    assert f"health check failed at step {step}: it broke" in result.message
+    assert "required but unavailable" in result.message
+
+
+def test_codegraph_row_auto_health_failure_is_the_named_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _healthy_repo(tmp_path)
+    (repo / ".ortusrc").write_text('codegraph = "auto"\n')
+    _all_binaries_present(monkeypatch)
+    _codegraph_health(monkeypatch, CodeGraphHealth(False, "status", "exited 1"))
+    result = check_mod.check_codegraph(repo, "claude")
+    assert result.ok, result.message
+    assert "auto fallback" in result.message
+    assert "failed at step status" in result.message
+
+
+@pytest.mark.codegraph_default
+def test_codegraph_row_skips_the_health_check_when_prerequisites_are_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _healthy_repo(tmp_path)
+    (repo / ".codegraph").rmdir()
+    _all_binaries_present(monkeypatch)
+    modes = _codegraph_health(monkeypatch, CodeGraphHealth(True))
+    assert not check_mod.check_codegraph(repo, "claude").ok
+    assert modes == []
 
 
 def test_codegraph_off_passes(

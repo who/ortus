@@ -2,8 +2,9 @@
 
 CodeGraph is optional in ``auto`` mode, explicit in ``off`` mode, and a hard
 prerequisite in ``required`` mode.  The parent process proves host capability
-with one stdio MCP ``tools/call`` and observes each agent phase's JSONL for a
-live ``tool_result``.
+with a three-step health check (strict status, a wildcard symbol query, and an
+MCP ``codegraph_node`` lookup of that symbol) and observes each agent phase's
+JSONL for a live, non-empty ``tool_result``.
 """
 
 from __future__ import annotations
@@ -26,8 +27,20 @@ from ortus.core.agy_backend import AGY_MCP_CONFIG_FILE, AGY_MCP_SERVER
 from ortus.core.init_render import read_agy_mcp_config, read_opencode_config
 from ortus.core.local_backend import LOCAL_TABLE_BACKENDS, OPENCODE_CONFIG_FILE
 
-MCP_ORIENT_QUERY = "orient to this repository"
 MCP_RPC_TIMEOUT = 20.0
+#: The health-check steps, as a failure names them.
+HEALTH_SYNC = "sync"
+HEALTH_STATUS = "status"
+HEALTH_QUERY = "query"
+HEALTH_NODE = "node"
+#: The warning a healthy index with nothing to look up passes with.
+HEALTH_NO_SYMBOLS = "CodeGraph healthy, no symbols to look up"
+#: Reply text CodeGraph returns when a lookup found nothing. Matched at the
+#: start of a text leaf, so source that merely quotes the phrase is not a miss.
+_MISS_TEXT = re.compile(
+    r"^\s*(?:no relevant code found\b|symbol \".*\" not found in the codebase)",
+    re.IGNORECASE | re.DOTALL,
+)
 #: Bound on one `codegraph sync` before a worker launches. Incremental syncs
 #: finish in well under a second; this is a hang guard, kept far below the
 #: grind worker timeout so a wedged sync cannot eat a window.
@@ -155,6 +168,30 @@ def _kill_group(proc: subprocess.Popen[str]) -> None:
 
 
 @dataclass(frozen=True)
+class CodeGraphHealth:
+    """Outcome of the status, query, and node health check.
+
+    ``failed_step`` names the step that failed (sync, status, query, or
+    node); a pass may still carry a ``warning``, as for an index with no
+    symbols to look up.
+    """
+
+    ok: bool
+    failed_step: str | None = None
+    detail: str | None = None
+    warning: str | None = None
+    symbol: str | None = None
+    file: str | None = None
+
+    def describe(self) -> str:
+        if not self.ok:
+            return f"health check failed at step {self.failed_step}: {self.detail}"
+        if self.warning:
+            return f"health check passed with a warning: {self.warning}"
+        return f"health check passed ({self.symbol} found in {self.file})"
+
+
+@dataclass(frozen=True)
 class CodeGraphEvent:
     phase: str
     tool: str
@@ -182,6 +219,11 @@ class CodeGraphSummary:
     @property
     def capability_observed(self) -> bool:
         return any(event.success for event in self.events)
+
+    @property
+    def handshake_observed(self) -> bool:
+        """A CodeGraph call succeeded and returned something: the handshake."""
+        return any(event.success and event.hit for event in self.events)
 
     def report(self) -> str:
         tools = sorted({event.tool for event in self.events})
@@ -339,22 +381,107 @@ class CodeGraphAdapter:
                     "the agent's CodeGraph MCP server."
                 )
             return probe
-        try:
-            self.mcp_tools_call(
-                repo,
-                MCP_ORIENT_QUERY,
-                command=cli_path or "codegraph",
-            )
-        except CodeGraphRpcError as exc:
-            reason = f"MCP tools/call failed: {exc}"
+        health = self.health_check(repo, mode, command=cli_path)
+        if not health.ok:
+            reason = f"CodeGraph {health.describe()}"
             if mode is CodeGraphMode.REQUIRED:
                 raise CodeGraphUnavailable(
-                    f"CodeGraph required but {reason}. "
+                    f"CodeGraph required but its {health.describe()}. "
                     "Run `codegraph init`/`codegraph sync`, install the CLI, and configure "
                     "the agent's CodeGraph MCP server."
-                ) from exc
+                )
             return CodeGraphProbe(mode, index, cli, False, reason, None)
+        if health.warning:
+            output.warn(health.warning)
         return probe
+
+    def health_check(
+        self,
+        repo: Path,
+        mode: CodeGraphMode,
+        *,
+        command: str | None = None,
+        timeout: float = MCP_RPC_TIMEOUT,
+    ) -> CodeGraphHealth:
+        """Prove the index and the MCP server work, with no per-language knowledge.
+
+        Refreshes the index first so a stale one is updated rather than failed,
+        then: `codegraph status --strict --json` must exit 0; `codegraph query
+        "" --limit 1 --json` picks any symbol; and the `codegraph_node` MCP tool
+        must find that symbol in its file. An index with no symbols passes
+        after the status step with a warning. A failed sync fails the check
+        under `required`; under `auto` the check goes on against the index on
+        disk and the pass carries the sync failure as a warning.
+        """
+        if mode is CodeGraphMode.OFF:
+            return CodeGraphHealth(False, HEALTH_STATUS, "disabled by policy")
+        if not (repo / ".codegraph").is_dir():
+            return CodeGraphHealth(
+                False, HEALTH_STATUS, "project index .codegraph/ is missing"
+            )
+        cli = command or _codegraph_binary() or "codegraph"
+        warnings: list[str] = []
+        sync = self.refresh(repo, CodeGraphProbe(mode, True, True, True))
+        if sync.failed:
+            if mode is CodeGraphMode.REQUIRED:
+                return CodeGraphHealth(False, HEALTH_SYNC, sync.detail)
+            warnings.append(f"CodeGraph {sync.detail}; checked the index on disk")
+
+        status = _run_cli([cli, "status", "--strict", "--json"], repo, timeout)
+        if isinstance(status, str):
+            return CodeGraphHealth(False, HEALTH_STATUS, status)
+        if status.returncode != 0:
+            return CodeGraphHealth(
+                False,
+                HEALTH_STATUS,
+                _exit_detail("codegraph status --strict", status)
+                + " (the index is unfinished, stale, or missing a language)",
+            )
+
+        query = _run_cli([cli, "query", "", "--limit", "1", "--json"], repo, timeout)
+        if isinstance(query, str):
+            return CodeGraphHealth(False, HEALTH_QUERY, query)
+        if query.returncode != 0:
+            return CodeGraphHealth(
+                False, HEALTH_QUERY, _exit_detail('codegraph query ""', query)
+            )
+        try:
+            results = _leading_json_array(query.stdout)
+        except ValueError as exc:
+            return CodeGraphHealth(False, HEALTH_QUERY, str(exc))
+        if not results:
+            warnings.insert(0, HEALTH_NO_SYMBOLS)
+            return CodeGraphHealth(True, warning="; ".join(warnings))
+        name, path = _symbol_location(results[0])
+        if name is None or path is None:
+            return CodeGraphHealth(
+                False,
+                HEALTH_QUERY,
+                '`codegraph query ""` returned a result with no node name and file',
+            )
+
+        try:
+            reply = self.mcp_tools_call(
+                repo,
+                name,
+                command=cli,
+                tool="codegraph_node",
+                arguments={"symbol": name, "file": path},
+                timeout=timeout,
+            )
+        except CodeGraphRpcError as exc:
+            return CodeGraphHealth(False, HEALTH_NODE, f"MCP tools/call failed: {exc}")
+        if reply.get("isError") or not _hit(reply) or not _mentions(reply, name):
+            return CodeGraphHealth(
+                False,
+                HEALTH_NODE,
+                f"`codegraph_node` did not return {name[:MAX_LABEL]!r} from {path}",
+                symbol=name,
+                file=path,
+            )
+        return CodeGraphHealth(
+            True, warning="; ".join(warnings) or None, symbol=name, file=path
+        )
 
     def mcp_tools_call(
         self,
@@ -364,12 +491,19 @@ class CodeGraphAdapter:
         command: str = "codegraph",
         args: tuple[str, ...] = ("serve", "--mcp"),
         timeout: float = MCP_RPC_TIMEOUT,
+        tool: str = "codegraph_explore",
+        arguments: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """One bounded ``codegraph_explore`` over CodeGraph's stdio MCP.
+        """One bounded CodeGraph tool call over CodeGraph's stdio MCP.
 
-        Drives the existing JSON-RPC 2.0 newline-delimited dialect. A third-party
-        MCP client is not required and is not used.
+        A ``codegraph_explore`` of ``query`` by default; ``tool`` and
+        ``arguments`` name any other tool, such as ``codegraph_node`` with a
+        symbol and its file. Drives the existing JSON-RPC 2.0 newline-delimited
+        dialect. A third-party MCP client is not required and is not used.
         """
+
+        if arguments is None:
+            arguments = {"query": query[:MAX_LABEL], "maxFiles": 1}
 
         argv = [command, *args]
         if "serve" in args:
@@ -412,13 +546,7 @@ class CodeGraphAdapter:
                     "jsonrpc": "2.0",
                     "id": 2,
                     "method": "tools/call",
-                    "params": {
-                        "name": "codegraph_explore",
-                        "arguments": {
-                            "query": query[:MAX_LABEL],
-                            "maxFiles": 1,
-                        },
-                    },
+                    "params": {"name": tool, "arguments": arguments},
                 },
             )
             reply = _rpc_recv(proc, expected_id=2, timeout=timeout)
@@ -559,8 +687,8 @@ def phase_contract(phase: CodeGraphPhase, probe: CodeGraphProbe) -> str:
         f"\n\n## CodeGraph phase contract v{SCHEMA_VERSION}\n"
         f"Phase: {phase.value}; policy: {policy}; outer index+CLI probe: "
         f"{'available' if probe.available else 'unavailable'}. "
-        "Before other work, test the registered CodeGraph MCP capability with one bounded "
-        "repository-orientation query. This tool event is the capability handshake. "
+        "After reading the work spec, the handshake is one codegraph_node lookup of a "
+        "symbol or file it names, not prose; only a non-empty result counts. "
         f"{fallback} {duties} Keep each query label under {MAX_LABEL} characters and never "
         "copy full source payloads into progress or bd comments."
     )
@@ -662,10 +790,19 @@ def append_normalized(log_path: Path, summary: CodeGraphSummary) -> None:
 
 
 def require_handshake(summary: CodeGraphSummary) -> None:
-    if summary.probe.mode is CodeGraphMode.REQUIRED and not summary.capability_observed:
+    """Under `required`, demand one successful CodeGraph call with a non-empty result."""
+    if summary.probe.mode is not CodeGraphMode.REQUIRED:
+        return
+    if not summary.capability_observed:
         raise CodeGraphUnavailable(
             f"CodeGraph required but the {summary.phase} agent reported no CodeGraph MCP "
             "tool capability. Configure the MCP server for this backend and retry."
+        )
+    if not summary.handshake_observed:
+        raise CodeGraphUnavailable(
+            f"CodeGraph required but every CodeGraph result the {summary.phase} agent "
+            "received was empty (for example 'No relevant code found'). The handshake "
+            "needs a non-empty lookup of a real file or symbol from the work spec."
         )
 
 
@@ -691,8 +828,93 @@ def _hit(result: object) -> bool:
             return _hit(json.loads(result))
         except (json.JSONDecodeError, ValueError):
             pass
+    if any(_MISS_TEXT.match(text) for text in _text_leaves(result)):
+        return False
     text = json.dumps(result, ensure_ascii=False).lower()
     return text not in ("[]", "{}", '""') and '"results":[]' not in text.replace(" ", "")
+
+
+def _text_leaves(value: object) -> Iterable[str]:
+    """Every string inside a tool result, decoding JSON-encoded strings once."""
+    if isinstance(value, str):
+        try:
+            decoded = json.loads(value)
+        except (json.JSONDecodeError, ValueError):
+            yield value
+            return
+        if isinstance(decoded, (dict, list)):
+            yield from _text_leaves(decoded)
+        else:
+            yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _text_leaves(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _text_leaves(item)
+
+
+def _mentions(result: object, name: str) -> bool:
+    return any(name in text for text in _text_leaves(result))
+
+
+def _run_cli(
+    argv: list[str], repo: Path, timeout: float
+) -> subprocess.CompletedProcess[str] | str:
+    """One bounded CodeGraph CLI call, or why it could not finish."""
+    shown = " ".join(argv[1:3])
+    try:
+        return subprocess.run(
+            argv,
+            cwd=repo,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return f"`codegraph {shown}` timed out after {timeout:g}s"
+    except OSError as exc:
+        return f"`codegraph {shown}` could not start: {exc}"
+
+
+def _exit_detail(label: str, proc: subprocess.CompletedProcess[str]) -> str:
+    said = (_sync_lines(proc.stderr) or _sync_lines(proc.stdout) or [""])[-1]
+    detail = f"`{label}` exited {proc.returncode}"
+    return f"{detail}: {said[:MAX_LABEL]}" if said else detail
+
+
+def _leading_json_array(stdout: str) -> list[Any]:
+    """The JSON array `codegraph query --json` prints, ignoring any trailing note.
+
+    The CLI follows the array with a plain line such as "Results truncated at
+    1; pass --limit to widen.", so only the leading value is decoded.
+    """
+    text = _ANSI.sub("", stdout or "").lstrip()
+    start = text.find("[")
+    if start == -1:
+        raise ValueError('`codegraph query ""` printed no JSON array')
+    try:
+        value, _ = json.JSONDecoder().raw_decode(text[start:])
+    except json.JSONDecodeError as exc:
+        raise ValueError(f'`codegraph query ""` printed unparseable JSON: {exc}') from exc
+    if not isinstance(value, list):
+        raise ValueError('`codegraph query ""` did not print a JSON array')
+    return value
+
+
+def _symbol_location(result: object) -> tuple[str | None, str | None]:
+    """The `node.name` and `node.filePath` of one `codegraph query --json` result."""
+    if not isinstance(result, dict):
+        return None, None
+    node = result.get("node")
+    node = node if isinstance(node, dict) else result
+    name = node.get("name")
+    path = node.get("filePath")
+    return (
+        name if isinstance(name, str) and name else None,
+        path if isinstance(path, str) and path else None,
+    )
 
 
 def _tool_records(obj: object) -> Iterable[tuple[str, str, object, object, object]]:

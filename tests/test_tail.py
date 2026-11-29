@@ -986,11 +986,16 @@ def test_opencode_backend_uses_opencode_decoder(
 def test_opencode_codegraph_handshake_is_rendered_and_recognised(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """AC-2: the flat MCP call renders as [MCP] and is the required-mode handshake."""
+    """AC-2: the flat MCP call renders as [MCP] and is recognised as a CodeGraph call.
+
+    Both calls in this capture returned "No relevant code found", so they are
+    misses and do not satisfy the required-mode handshake.
+    """
     from ortus.core.codegraph import (
         CodeGraphMode,
         CodeGraphPhase,
         CodeGraphProbe,
+        CodeGraphUnavailable,
         parse_transcript,
         require_handshake,
     )
@@ -1013,7 +1018,9 @@ def test_opencode_codegraph_handshake_is_rendered_and_recognised(
     ]
     assert [event.query for event in summary.events] == ["hello", "README hello"]
     assert all(event.success for event in summary.events)
-    require_handshake(summary)
+    assert not summary.handshake_observed
+    with pytest.raises(CodeGraphUnavailable, match="was empty"):
+        require_handshake(summary)
 
 
 def test_local_backend_uses_opencode_decoder(

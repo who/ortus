@@ -24,9 +24,12 @@ flowchart TD
 ## The three policies
 
 `required` is the default. It fails before agent launch when `.codegraph/` or
-the `codegraph` CLI is missing, fails when a phase transcript contains no
-CodeGraph MCP capability handshake, and blocks verification if the post-edit
-`codegraph sync` fails. `auto` stays selectable for a best-effort posture.
+the `codegraph` CLI is missing, or when the health check fails: after a sync,
+`codegraph status --strict` must pass, `codegraph query ""` picks any symbol,
+and the MCP `codegraph_node` tool must find it (an index with no symbols passes
+with a warning). It fails when a phase transcript contains no CodeGraph call
+with a non-empty result, so "No relevant code found" is not a handshake, and it
+blocks verification if the post-edit `codegraph sync` fails. `auto` stays selectable for a best-effort posture.
 Planning and each grind issue transaction emit a clear activation or fallback
 decision, and missing or unhealthy CodeGraph falls back to grep/Read. `off`
 performs no CodeGraph calls and reports that it is disabled. It is the escape

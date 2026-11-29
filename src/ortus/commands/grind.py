@@ -2733,7 +2733,7 @@ def grind(
                         start_offset=phase_offset,
                     )
                     if (
-                        implementation_summary.capability_observed
+                        implementation_summary.handshake_observed
                         and not impl_handshake_logged
                     ):
                         impl_handshake_logged = True

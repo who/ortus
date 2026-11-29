@@ -18,7 +18,7 @@ from typer.testing import CliRunner
 
 from ortus.cli import app
 from ortus.commands import grind as grind_mod
-from ortus.core.codegraph import CodeGraphAdapter
+from ortus.core.codegraph import CodeGraphAdapter, CodeGraphHealth
 from ortus.core.local_backend import LocalConfig, LocalServerError, serving_hint
 from tests.test_grind import (
     _bd_repo,
@@ -430,8 +430,8 @@ def test_opencode_required_without_mcp_aborts_before_probe(
     rpcs: list[object] = []
     monkeypatch.setattr(
         CodeGraphAdapter,
-        "mcp_tools_call",
-        lambda self, *a, **k: rpcs.append(a) or {"content": []},
+        "health_check",
+        lambda self, *a, **k: rpcs.append(a) or CodeGraphHealth(True),
     )
     monkeypatch.setattr(grind_mod, "_make_runner", lambda *a, **k: _NeverRuns())
 
