@@ -26,6 +26,7 @@ from ortus.core.codegraph import (
     parse_transcript,
     phase_contract,
     require_handshake,
+    sync_before_launch,
 )
 from ortus.core.config import DEFAULT_CODEGRAPH_MODE, load_config
 from ortus.core.profiles import AgentProfile, Phase, ProfileError
@@ -217,6 +218,15 @@ def plan(
 
     if prd is not None and not prd.is_file():
         output.error(f"PRD not found at {prd}")
+        raise typer.Exit(code=1)
+
+    # One sync before the one CodeGraph-using worker this verb launches.
+    try:
+        sync_before_launch(
+            adapter, target, probe, log=lambda line: output.progress("plan", line)
+        )
+    except CodeGraphUnavailable as exc:
+        output.error(str(exc))
         raise typer.Exit(code=1)
 
     log_dir = target / "logs"

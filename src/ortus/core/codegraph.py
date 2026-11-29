@@ -9,21 +9,29 @@ live ``tool_result``.
 from __future__ import annotations
 
 import json
+import os
+import re
 import select
 import shutil
+import signal
 import subprocess
 import time
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
+from ortus.core import output
 from ortus.core.agy_backend import AGY_MCP_CONFIG_FILE, AGY_MCP_SERVER
 from ortus.core.init_render import read_agy_mcp_config, read_opencode_config
 from ortus.core.local_backend import LOCAL_TABLE_BACKENDS, OPENCODE_CONFIG_FILE
 
 MCP_ORIENT_QUERY = "orient to this repository"
 MCP_RPC_TIMEOUT = 20.0
+#: Bound on one `codegraph sync` before a worker launches. Incremental syncs
+#: finish in well under a second; this is a hang guard, kept far below the
+#: grind worker timeout so a wedged sync cannot eat a window.
+SYNC_TIMEOUT = 30.0
 
 SCHEMA_VERSION = 1
 MAX_EVENTS = 50
@@ -80,6 +88,70 @@ class CodeGraphProbe:
     available: bool
     reason: str | None = None
     capability: CodeGraphCapability | None = None
+
+
+SYNC_SKIPPED = "skipped"
+SYNC_FRESH = "fresh"
+SYNC_FAILED = "sync-failed"
+SYNC_TIMED_OUT = "sync-timeout"
+
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_SYNC_DECORATION = "\u2502\u250c\u2514\u25cf\u25c7\u25c6\u25b2\u25a0 \t-"
+_FILES_CHANGED = re.compile(
+    r"\b(\d+)\s+(?:changed\s+|modified\s+|updated\s+)?files?\b", re.IGNORECASE
+)
+
+
+@dataclass(frozen=True)
+class CodeGraphSync:
+    """What one `codegraph sync` before a launch did, or why it did not run."""
+
+    freshness: str
+    duration_ms: int | None = None
+    files_changed: int | None = None
+    detail: str | None = None
+
+    @property
+    def skipped(self) -> bool:
+        return self.freshness == SYNC_SKIPPED
+
+    @property
+    def failed(self) -> bool:
+        return self.freshness in (SYNC_FAILED, SYNC_TIMED_OUT)
+
+    def log_line(self) -> str:
+        files = "unknown" if self.files_changed is None else str(self.files_changed)
+        duration = "n/a" if self.duration_ms is None else f"{self.duration_ms}ms"
+        line = f"CodeGraph sync: {self.freshness}, files_changed={files}, {duration}"
+        return f"{line} ({self.detail})" if self.detail else line
+
+
+def _sync_lines(text: str) -> list[str]:
+    """The CLI's styled progress UI reduced to its plain message lines."""
+    lines = []
+    for raw in _ANSI.sub("", text or "").splitlines():
+        line = raw.strip().strip(_SYNC_DECORATION).strip()
+        if line:
+            lines.append(line)
+    return lines
+
+
+def _files_changed(stdout: str) -> int | None:
+    """The changed-file count `codegraph sync` reported, or None when unstated."""
+    for line in _sync_lines(stdout):
+        if "up to date" in line.lower():
+            return 0
+        match = _FILES_CHANGED.search(line)
+        if match:
+            return int(match.group(1))
+    return None
+
+
+def _kill_group(proc: subprocess.Popen[str]) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        proc.kill()
 
 
 @dataclass(frozen=True)
@@ -368,15 +440,90 @@ class CodeGraphAdapter:
             except subprocess.TimeoutExpired:
                 proc.wait(timeout=1)
 
-    def refresh(self, repo: Path, probe: CodeGraphProbe) -> tuple[str, int | None]:
-        if not probe.available or probe.mode is CodeGraphMode.OFF:
-            return "not-supported", None
+    def refresh(
+        self, repo: Path, probe: CodeGraphProbe, *, timeout: float = SYNC_TIMEOUT
+    ) -> CodeGraphSync:
+        """Run one bounded `codegraph sync` so the next worker reads a current index.
+
+        Skipped under `off` and when `.codegraph/` is absent: creating an index
+        is `ortus init`'s job. A probe that degraded on MCP still syncs when the
+        index exists, since its CLI search can read the refreshed index. Success
+        is the exit status alone; the CLI writes styled progress either way.
+        """
+        if probe.mode is CodeGraphMode.OFF:
+            return CodeGraphSync(SYNC_SKIPPED, detail="disabled by policy")
+        if not (repo / ".codegraph").is_dir():
+            return CodeGraphSync(
+                SYNC_SKIPPED, detail="project index .codegraph/ is missing"
+            )
         started = time.monotonic()
-        proc = subprocess.run(
-            ["codegraph", "sync"], cwd=repo, capture_output=True, text=True, check=False
-        )
-        duration = int((time.monotonic() - started) * 1000)
-        return ("fresh" if proc.returncode == 0 else "sync-failed"), duration
+
+        def elapsed() -> int:
+            return int((time.monotonic() - started) * 1000)
+
+        try:
+            proc = subprocess.Popen(
+                [_codegraph_binary() or "codegraph", "sync"],
+                cwd=repo,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            return CodeGraphSync(
+                SYNC_FAILED, elapsed(), detail=f"`codegraph sync` could not start: {exc}"
+            )
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_group(proc)
+            try:
+                proc.communicate(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+            return CodeGraphSync(
+                SYNC_TIMED_OUT,
+                elapsed(),
+                detail=f"`codegraph sync` timed out after {timeout:g}s",
+            )
+        duration = elapsed()
+        if proc.returncode != 0:
+            said = (_sync_lines(stderr) or _sync_lines(stdout) or [""])[-1][:MAX_LABEL]
+            detail = f"`codegraph sync` exited {proc.returncode}"
+            return CodeGraphSync(
+                SYNC_FAILED, duration, detail=f"{detail}: {said}" if said else detail
+            )
+        return CodeGraphSync(SYNC_FRESH, duration, _files_changed(stdout))
+
+
+def sync_before_launch(
+    adapter: CodeGraphAdapter,
+    repo: Path,
+    probe: CodeGraphProbe,
+    *,
+    log: Callable[[str], None] | None = None,
+) -> CodeGraphSync:
+    """Refresh the index right before a CodeGraph-using worker starts.
+
+    One policy for every verb that launches such a worker: a skip is silent,
+    a sync is logged, a failure warns under `auto`, and under `required` it
+    raises `CodeGraphUnavailable` so the caller launches nothing.
+    """
+    result = adapter.refresh(repo, probe)
+    if result.skipped:
+        return result
+    if log is not None:
+        log(result.log_line())
+    if result.failed:
+        if probe.mode is CodeGraphMode.REQUIRED:
+            raise CodeGraphUnavailable(
+                f"CodeGraph required but {result.detail}, so the worker was not "
+                "launched. Run `codegraph sync` in the repository to see the error."
+            )
+        output.warn(f"CodeGraph {result.detail}; the worker reads the index on disk")
+    return result
 
 
 def phase_contract(phase: CodeGraphPhase, probe: CodeGraphProbe) -> str:

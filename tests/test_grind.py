@@ -2474,8 +2474,10 @@ def test_grind_healthy_codegraph_lines_are_log_only(
         def probe(self, repo: Path, mode: object, *, backend: str = "claude") -> object:
             return CodeGraphProbe(mode, True, True, True)
 
-        def refresh(self, repo: Path, probe: object) -> tuple[str, int]:
-            return ("fresh", 3)
+        def refresh(self, repo: Path, probe: object) -> object:
+            from ortus.core.codegraph import CodeGraphSync
+
+            return CodeGraphSync("fresh", 3)
 
     _fake_sandbox(monkeypatch)
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "fake-home"))
@@ -3026,8 +3028,10 @@ def test_silent_fresh_worker_under_required_fails_handshake(
         def probe(self, repo: Path, mode: object, *, backend: str = "claude") -> object:
             return CodeGraphProbe(mode, True, True, True)
 
-        def refresh(self, repo: Path, probe: object) -> tuple[str, int]:
-            return ("fresh", 1)
+        def refresh(self, repo: Path, probe: object) -> object:
+            from ortus.core.codegraph import CodeGraphSync
+
+            return CodeGraphSync("fresh", 1)
 
     monkeypatch.setattr(grind_mod, "_make_codegraph", lambda: _AvailableCodeGraph())
     result = runner.invoke(

@@ -21,6 +21,7 @@ from ortus.core.codegraph import (
     CodeGraphAdapter,
     CodeGraphMode,
     CodeGraphProbe,
+    CodeGraphSync,
     CodeGraphUnavailable,
     require_handshake,
 )
@@ -42,11 +43,16 @@ def _available_probe(mode: object) -> CodeGraphProbe:
 
 
 class _AvailableCodeGraph:
+    def __init__(self, sync: CodeGraphSync | None = None) -> None:
+        self.sync = sync or CodeGraphSync("fresh", 1, 0)
+        self.refreshes = 0
+
     def probe(self, repo: Path, mode: object, *, backend: str = "claude") -> object:
         return _available_probe(mode)
 
-    def refresh(self, repo: Path, probe: object) -> tuple[str, int]:
-        return ("fresh", 1)
+    def refresh(self, repo: Path, probe: object) -> CodeGraphSync:
+        self.refreshes += 1
+        return self.sync
 
 
 def _emit_query(log_path: Path, phase: str) -> None:
@@ -363,3 +369,150 @@ def test_agy_required_grind_without_registration_stops_before_any_claim(
     assert result.exit_code == 1, result.stdout + result.stderr
     compact = "".join((result.stdout + result.stderr).split())
     assert ".agents/mcp_config.jsondoesnotregisteracodegraphMCPserver" in compact
+
+
+# --- one `codegraph sync` at the start of each window that launches ---------
+
+
+class _CountingRunner(_HandshakeThenCloseRunner):
+    def __init__(self, host: Path) -> None:
+        super().__init__(host)
+        self.launches = 0
+
+    def run(self, prompt: str, **kwargs: object) -> int:
+        self.launches += 1
+        return super().run(prompt, **kwargs)
+
+
+@pytest.fixture
+def two_window_repo(tmp_path: Path) -> tuple[Path, list[str]]:
+    repo, first = _claimable(tmp_path, "sync-per-window", "first window")
+    return repo, [first, _create_ready_issue(repo, "second window")]
+
+
+@pytest.mark.slow
+def test_grind_refresh_sync_runs_once_per_launching_window(
+    two_window_repo: tuple[Path, list[str]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AC-2: each window that launches a worker syncs the index once first."""
+    repo, ids = two_window_repo
+    adapter = _AvailableCodeGraph(CodeGraphSync("fresh", 7, 2))
+    worker = _CountingRunner(repo)
+    _fake_sandbox(monkeypatch)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "fake-home"))
+    monkeypatch.setattr(grind_mod, "_make_runner", lambda *a, **k: worker)
+    monkeypatch.setattr(grind_mod, "_make_codegraph", lambda: adapter)
+    result = runner.invoke(
+        app,
+        ["grind", str(repo), "--codegraph", "auto", "--tasks", "2", "--idle-sleep", "0"],
+    )
+    assert result.exit_code == 0, result.stdout + result.stderr
+    assert worker.launches == 2
+    assert adapter.refreshes == 2
+    log = _grind_log(repo)
+    assert log.count("CodeGraph sync: fresh, files_changed=2, 7ms") == 2, log
+    assert log.count('"kind":"phase_summary","phase":"implementation"') == 2, log
+    assert '"freshness":"not-refreshed"' not in log, log
+
+
+@pytest.mark.slow
+def test_grind_refresh_sync_skipped_when_policy_is_off(
+    claimable_repo: tuple[Path, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AC-2: under `off` no `codegraph sync` runs, even with an index on disk."""
+    from ortus.core import codegraph as codegraph_mod
+
+    repo, issue_id = claimable_repo
+    (repo / ".codegraph").mkdir(exist_ok=True)
+    marker = tmp_path / "sync-ran"
+    cli = tmp_path / "bin" / "codegraph"
+    cli.parent.mkdir(parents=True)
+    cli.write_text(f"#!/bin/sh\ntouch {marker}\n")
+    cli.chmod(0o755)
+    monkeypatch.setattr(codegraph_mod, "_codegraph_binary", lambda: str(cli))
+    _fake_sandbox(monkeypatch)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "fake-home"))
+    monkeypatch.setattr(
+        grind_mod, "_make_runner", lambda *a, **k: _CloseWithoutClaimsRunner(repo)
+    )
+    result = runner.invoke(
+        app,
+        ["grind", str(repo), "--codegraph", "off", "--tasks", "1", "--idle-sleep", "0"],
+    )
+    assert result.exit_code == 0, result.stdout + result.stderr
+    assert _issue(repo, issue_id)["status"] == "closed"
+    assert not marker.exists()
+    assert "CodeGraph sync:" not in _grind_log(repo)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    "sync",
+    [
+        CodeGraphSync("sync-failed", 4, detail="`codegraph sync` exited 2: locked"),
+        CodeGraphSync("sync-timeout", 30000, detail="`codegraph sync` timed out after 30s"),
+    ],
+    ids=["failed", "timeout"],
+)
+def test_grind_auto_refresh_sync_failure_warns_and_still_launches(
+    claimable_repo: tuple[Path, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sync: CodeGraphSync,
+) -> None:
+    """AC-3: under `auto` a failed or timed-out sync warns; the window runs."""
+    repo, issue_id = claimable_repo
+    worker = _CountingRunner(repo)
+    _fake_sandbox(monkeypatch)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "fake-home"))
+    monkeypatch.setattr(grind_mod, "_make_runner", lambda *a, **k: worker)
+    monkeypatch.setattr(grind_mod, "_make_codegraph", lambda: _AvailableCodeGraph(sync))
+    result = runner.invoke(
+        app,
+        ["grind", str(repo), "--codegraph", "auto", "--tasks", "1", "--idle-sleep", "0"],
+    )
+    combined = "".join((result.stdout + result.stderr).split())
+    assert result.exit_code == 0, result.stdout + result.stderr
+    assert worker.launches == 1
+    assert _issue(repo, issue_id)["status"] == "closed"
+    assert "".join(str(sync.detail).split()) in combined
+    assert f"CodeGraph sync: {sync.freshness}" in _grind_log(repo)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    "sync",
+    [
+        CodeGraphSync("sync-failed", 4, detail="`codegraph sync` exited 2: locked"),
+        CodeGraphSync("sync-timeout", 30000, detail="`codegraph sync` timed out after 30s"),
+    ],
+    ids=["failed", "timeout"],
+)
+def test_grind_required_refresh_sync_failure_refuses_the_window(
+    claimable_repo: tuple[Path, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sync: CodeGraphSync,
+) -> None:
+    """AC-3: under `required` a failed sync launches no worker and exits 1."""
+    repo, issue_id = claimable_repo
+    worker = _CountingRunner(repo)
+    _fake_sandbox(monkeypatch)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "fake-home"))
+    monkeypatch.setattr(grind_mod, "_make_runner", lambda *a, **k: worker)
+    monkeypatch.setattr(grind_mod, "_make_codegraph", lambda: _AvailableCodeGraph(sync))
+    result = runner.invoke(
+        app,
+        ["grind", str(repo), "--codegraph", "required", "--tasks", "1", "--idle-sleep", "0"],
+    )
+    combined = "".join((result.stdout + result.stderr).split())
+    assert result.exit_code == 1, result.stdout + result.stderr
+    assert worker.launches == 0
+    assert _issue(repo, issue_id)["status"] == "open"
+    assert "CodeGraphrequiredbut" in combined
+    assert "".join(str(sync.detail).split()) in combined
+    assert "workerwasnotlaunched" in combined

@@ -661,3 +661,141 @@ def test_agy_errored_codegraph_step_is_not_a_handshake(tmp_path: Path) -> None:
     assert "codegraph.codegraph_explore: tool error" in summary.fallbacks
     with pytest.raises(CodeGraphUnavailable):
         require_handshake(summary)
+
+
+# --- refresh(): one bounded `codegraph sync` before a worker launches -------
+
+
+def _fake_sync_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str
+) -> Path:
+    """A `codegraph` on the resolver seam whose `sync` runs ``body``."""
+    cli = tmp_path / "bin" / "codegraph"
+    cli.parent.mkdir(parents=True, exist_ok=True)
+    cli.write_text("#!/bin/sh\n" + body + "\n")
+    cli.chmod(0o755)
+    monkeypatch.setattr("ortus.core.codegraph._codegraph_binary", lambda: str(cli))
+    return cli
+
+
+def _indexed(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    (repo / ".codegraph").mkdir(parents=True)
+    return repo
+
+
+def test_refresh_sync_success_is_fresh_with_files_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ortus.core.codegraph import SYNC_FRESH
+
+    repo = _indexed(tmp_path)
+    _fake_sync_cli(
+        tmp_path,
+        monkeypatch,
+        'pwd > "$(dirname "$0")/cwd"; echo "$1" > "$(dirname "$0")/argv"\n'
+        "echo '│ Synced 4 changed files'; echo 'styled progress' >&2",
+    )
+    result = CodeGraphAdapter().refresh(repo, _available())
+    assert result.freshness == SYNC_FRESH
+    assert result.files_changed == 4
+    assert result.duration_ms is not None
+    assert (tmp_path / "bin" / "argv").read_text().strip() == "sync"
+    assert Path((tmp_path / "bin" / "cwd").read_text().strip()) == repo.resolve()
+
+
+def test_refresh_sync_up_to_date_and_unparsed_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _indexed(tmp_path)
+    _fake_sync_cli(tmp_path, monkeypatch, "echo '●  Already up to date'")
+    assert CodeGraphAdapter().refresh(repo, _available()).files_changed == 0
+    _fake_sync_cli(tmp_path, monkeypatch, "echo 'Done'")
+    result = CodeGraphAdapter().refresh(repo, _available())
+    assert result.freshness == "fresh"
+    assert result.files_changed is None
+
+
+def test_refresh_sync_nonzero_exit_is_a_failure_naming_the_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ortus.core.codegraph import SYNC_FAILED
+
+    repo = _indexed(tmp_path)
+    _fake_sync_cli(tmp_path, monkeypatch, "echo 'index locked' >&2; exit 3")
+    result = CodeGraphAdapter().refresh(repo, _available())
+    assert result.freshness == SYNC_FAILED
+    assert result.failed
+    assert "exited 3" in (result.detail or "")
+    assert "index locked" in (result.detail or "")
+
+
+def test_refresh_sync_timeout_is_a_failure_and_kills_the_hang(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    from ortus.core.codegraph import SYNC_TIMED_OUT
+
+    repo = _indexed(tmp_path)
+    _fake_sync_cli(tmp_path, monkeypatch, "sleep 30 & wait")
+    started = time.monotonic()
+    result = CodeGraphAdapter().refresh(repo, _available(), timeout=0.5)
+    assert time.monotonic() - started < 10
+    assert result.freshness == SYNC_TIMED_OUT
+    assert result.failed
+    assert "timed out" in (result.detail or "")
+    assert result.duration_ms is not None
+
+
+def test_refresh_sync_default_timeout_is_thirty_seconds() -> None:
+    import inspect
+
+    from ortus.core.codegraph import SYNC_TIMEOUT
+
+    assert SYNC_TIMEOUT == 30.0
+    default = inspect.signature(CodeGraphAdapter.refresh).parameters["timeout"].default
+    assert default == SYNC_TIMEOUT
+
+
+def test_refresh_skips_sync_when_off_or_unindexed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cli = _fake_sync_cli(tmp_path, monkeypatch, 'touch "$(dirname "$0")/ran"')
+    indexed = _indexed(tmp_path)
+    off = CodeGraphProbe(CodeGraphMode.OFF, True, True, True)
+    assert CodeGraphAdapter().refresh(indexed, off).skipped
+    unindexed = tmp_path / "bare"
+    unindexed.mkdir()
+    assert CodeGraphAdapter().refresh(unindexed, _available()).skipped
+    assert not (cli.parent / "ran").exists()
+
+
+def test_refresh_syncs_an_indexed_repo_whose_auto_probe_degraded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _indexed(tmp_path)
+    _fake_sync_cli(tmp_path, monkeypatch, "exit 0")
+    degraded = CodeGraphProbe(CodeGraphMode.AUTO, True, True, False, "MCP failed")
+    assert CodeGraphAdapter().refresh(repo, degraded).freshness == "fresh"
+
+
+def test_sync_before_launch_auto_failure_warns_and_required_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ortus.core import output
+    from ortus.core.codegraph import sync_before_launch
+
+    repo = _indexed(tmp_path)
+    _fake_sync_cli(tmp_path, monkeypatch, "exit 2")
+    warnings: list[str] = []
+    monkeypatch.setattr(output, "warn", lambda message, *a, **k: warnings.append(message))
+    lines: list[str] = []
+    result = sync_before_launch(
+        CodeGraphAdapter(), repo, _available(CodeGraphMode.AUTO), log=lines.append
+    )
+    assert result.failed
+    assert warnings and "exited 2" in warnings[0]
+    assert lines and lines[0].startswith("CodeGraph sync: sync-failed")
+    with pytest.raises(CodeGraphUnavailable, match="codegraph sync. exited 2"):
+        sync_before_launch(CodeGraphAdapter(), repo, _available(CodeGraphMode.REQUIRED))

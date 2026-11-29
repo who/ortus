@@ -68,6 +68,7 @@ from ortus.core.codegraph import (
     parse_transcript,
     phase_contract,
     require_handshake,
+    sync_before_launch,
 )
 from ortus.core.prompt_audit import audit_enabled, audit_note
 from ortus.core.prompt_prefix import stable_prefix_note
@@ -2683,6 +2684,19 @@ def grind(
                 else:
                     iteration_prompt = _legacy_prompt(condition, resolved_backend)
 
+                # The index is synced at the start of every window, just
+                # before the worker launches, so it covers the previous
+                # window's landing and any pull or edit since. Required mode
+                # launches nothing on a failed sync; grind has not claimed.
+                try:
+                    window_sync = sync_before_launch(
+                        codegraph_adapter, target, codegraph_probe, log=write_log
+                    )
+                except CodeGraphUnavailable as exc:
+                    write_log(f"iter prep: HALT — {exc}")
+                    output.error(str(exc))
+                    raise typer.Exit(code=1)
+
                 # A stuck-but-alive worker would otherwise block the entire
                 # loop forever (only a human kill recovers it). --worker-timeout
                 # hard-caps the iteration: on exceed the runner SIGTERM/SIGKILLs
@@ -2932,6 +2946,11 @@ def grind(
                 # reads bd status. Worker process exit is not a CodeGraph signal.
                 if implementation_worker_ran:
                     _poll_impl_handshake()
+                    if not window_sync.skipped:
+                        implementation_summary.freshness = window_sync.freshness
+                        implementation_summary.sync_duration_ms = (
+                            window_sync.duration_ms
+                        )
                     append_normalized(log, implementation_summary)
                     if (
                         not implementation_summary.capability_observed

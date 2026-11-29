@@ -441,3 +441,98 @@ def test_plan_writes_timestamped_log(
     assert re.fullmatch(r"plan-\d{8}-\d{6}\.log", matches[0].name), matches[0].name
     # Old fixed-name file must not be created.
     assert not (bd_workspace / "logs" / "plan.log").exists()
+
+
+# --- one `codegraph sync` before plan's CodeGraph-using worker --------------
+
+
+class _SyncingCodeGraph:
+    def __init__(self, sync: object) -> None:
+        self.sync = sync
+        self.refreshes = 0
+
+    def probe(self, repo: Path, mode: object, *, backend: str = "claude") -> object:
+        from ortus.core.codegraph import CodeGraphProbe
+
+        return CodeGraphProbe(mode, True, True, True)
+
+    def refresh(self, repo: Path, probe: object) -> object:
+        self.refreshes += 1
+        return self.sync
+
+
+def test_plan_codegraph_sync_runs_once_before_the_worker(
+    bd_workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-4: plan syncs the index once, and before its worker starts."""
+    from ortus.core.codegraph import CodeGraphSync
+
+    adapter = _SyncingCodeGraph(CodeGraphSync("fresh", 9, 1))
+    seen_at_launch: list[int] = []
+
+    class _Recording(ClaudeRunner):
+        def run(self, prompt: str, **kwargs: object) -> int:
+            seen_at_launch.append(adapter.refreshes)
+            return super().run(prompt, **kwargs)
+
+    monkeypatch.setattr(
+        plan_mod, "_make_runner", lambda: _Recording(claude_binary=str(FAKE_CLAUDE_PLAN))
+    )
+    monkeypatch.setattr(plan_mod, "_make_codegraph", lambda: adapter)
+    result = runner.invoke(
+        app, ["plan", str(bd_workspace), str(TINY_PRD), "--codegraph", "auto"]
+    )
+    assert result.exit_code == 0, result.stdout + result.stderr
+    assert adapter.refreshes == 1
+    assert seen_at_launch == [1]
+    assert "CodeGraph sync: fresh, files_changed=1, 9ms" in _plain(result.stderr)
+
+
+def test_plan_codegraph_sync_failure_under_required_launches_nothing(
+    bd_workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-4: a required-mode sync failure refuses before the worker starts."""
+    from ortus.core.codegraph import CodeGraphSync
+
+    adapter = _SyncingCodeGraph(
+        CodeGraphSync("sync-timeout", 30000, detail="`codegraph sync` timed out after 30s")
+    )
+    launches: list[str] = []
+
+    class _Never:
+        def run(self, prompt: str, **kwargs: object) -> int:
+            launches.append(prompt)
+            return 0
+
+    monkeypatch.setattr(plan_mod, "_make_runner", lambda: _Never())
+    monkeypatch.setattr(plan_mod, "_make_codegraph", lambda: adapter)
+    result = runner.invoke(
+        app, ["plan", str(bd_workspace), str(TINY_PRD), "--codegraph", "required"]
+    )
+    combined = "".join(_plain(result.stdout + result.stderr).split())
+    assert result.exit_code == 1, result.stdout + result.stderr
+    assert launches == []
+    assert "timedoutafter30s" in combined
+    assert "workerwasnotlaunched" in combined
+
+
+def test_plan_codegraph_sync_skipped_when_policy_is_off(
+    bd_workspace: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """AC-4: under `off` plan runs no `codegraph sync`, index or not."""
+    from ortus.core import codegraph as codegraph_mod
+
+    (bd_workspace / ".codegraph").mkdir(exist_ok=True)
+    marker = tmp_path / "sync-ran"
+    cli = tmp_path / "bin" / "codegraph"
+    cli.parent.mkdir(parents=True)
+    cli.write_text(f"#!/bin/sh\ntouch {marker}\n")
+    cli.chmod(0o755)
+    monkeypatch.setattr(codegraph_mod, "_codegraph_binary", lambda: str(cli))
+    _swap_runner(monkeypatch, str(FAKE_CLAUDE_PLAN))
+    result = runner.invoke(
+        app, ["plan", str(bd_workspace), str(TINY_PRD), "--codegraph", "off"]
+    )
+    assert result.exit_code == 0, result.stdout + result.stderr
+    assert not marker.exists()
+    assert "CodeGraph sync:" not in _plain(result.stderr)
