@@ -128,10 +128,10 @@ bd close <id>         # Complete work
 See the canonical session-close checklist at the top of this file.
 <!-- END BEADS INTEGRATION -->
 
-<!-- BEGIN ortus block=agents schema=6 generated-by=ortus@0.6.1.dev27+g67855ee -->
+<!-- BEGIN ortus block=agents schema=6 generated-by=ortus@0.7.0 -->
 ## Ortus session rules
 
-Managed by Ortus 0.6.1.dev27+g67855ee. Edit outside the markers freely — `ortus init`
+Managed by Ortus 0.7.0. Edit outside the markers freely — `ortus init`
 rewrites only what sits between them, and `ortus check` reports drift.
 
 ### Issue tracking with bd

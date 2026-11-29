@@ -163,10 +163,10 @@ bd close <id>         # Complete work
 - If push fails, resolve and retry until it succeeds
 <!-- END BEADS INTEGRATION -->
 
-<!-- BEGIN ortus block=pointer schema=1 generated-by=ortus@0.6.1.dev27+g67855ee -->
+<!-- BEGIN ortus block=pointer schema=1 generated-by=ortus@0.7.0 -->
 ## Ortus session rules
 
-Managed by Ortus 0.6.1.dev27+g67855ee. Edit outside the markers freely — `ortus init`
+Managed by Ortus 0.7.0. Edit outside the markers freely — `ortus init`
 rewrites only what sits between them, and `ortus check` reports drift.
 
 `AGENTS.md` in this repo is the session contract: read it first, and follow its
