@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import time
 from pathlib import Path
 
 import pytest
@@ -476,3 +478,166 @@ def test_cache_write_refuses_when_not_ignored(tmp_path: Path) -> None:
     with pytest.raises(DreamCacheNotIgnored):
         load_or_prepare(window, repo=repo)
     assert not (repo / ".ortus").exists()
+
+
+# --- --since by run start -----------------------------------------------------
+
+_SINCE_SETTINGS = {
+    "max_beads": 50,
+    "reader_chunk_tokens": 100_000,
+    "budget_tokens": 10**9,
+}
+
+
+def _stamp_line(started: float) -> str:
+    return time.strftime("[%Y-%m-%d %H:%M:%S]", time.localtime(started))
+
+
+def _since_log(
+    directory: Path,
+    name: str,
+    bead: str,
+    *,
+    first_line: float | None,
+    mtime: float,
+) -> Path:
+    log = directory / name
+    banner = "" if first_line is None else f"{_stamp_line(first_line)} "
+    log.write_text(
+        f"{banner}=== ortus grind started (shape; backend=claude) ===\n"
+        f"[2026-10-11 00:00:01] iter prep: worker will claim {bead} via goal-prompt\n"
+        "plain\n",
+        encoding="utf-8",
+    )
+    os.utime(log, (mtime, mtime))
+    return log
+
+
+def _run_name(started: float) -> str:
+    return time.strftime("grind-%Y%m%d-%H%M%S.log", time.localtime(started))
+
+
+def _since_beads(tmp_path: Path, logs: list[Path], since: str, now: float) -> set[str]:
+    from ortus.commands.dream import select_windows
+
+    repo = _ignored_repo(tmp_path)
+    prepared = [prepare_window(w) for log in logs for w in split_windows(log)]
+    selection = select_windows(
+        repo,
+        prepared,
+        key="k",
+        settings={**_SINCE_SETTINGS, "since": since},
+        logs=[],
+        beads=[],
+        reread=False,
+        log_count=len(logs),
+        now=now,
+    )
+    return {item.window.bead_id for item in selection.candidates}
+
+
+def test_since_uses_run_start_not_mtime(tmp_path: Path) -> None:
+    now = time.time()
+    old, recent = now - 10 * 86_400, now - 3_600
+    fresh_run = _since_log(
+        tmp_path, _run_name(recent), "ortus-new1", first_line=recent, mtime=old
+    )
+    touched_old_run = _since_log(
+        tmp_path, _run_name(old), "ortus-old1", first_line=old, mtime=now
+    )
+
+    beads = _since_beads(tmp_path, [fresh_run, touched_old_run], "1d", now)
+
+    assert beads == {"ortus-new1"}
+
+
+def test_since_falls_back_to_first_line_stamp(tmp_path: Path) -> None:
+    now = time.time()
+    inside = _since_log(
+        tmp_path, "grind-manual-a.log", "ortus-in1", first_line=now - 3_600, mtime=0.0
+    )
+    outside = _since_log(
+        tmp_path, "grind-manual-b.log", "ortus-out1", first_line=now - 5 * 86_400, mtime=now
+    )
+
+    assert _since_beads(tmp_path, [inside, outside], "1d", now) == {"ortus-in1"}
+
+
+def test_since_falls_back_to_mtime_without_a_stamp(tmp_path: Path) -> None:
+    now = time.time()
+    recent = _since_log(
+        tmp_path, "grind-manual-a.log", "ortus-in1", first_line=None, mtime=now - 3_600
+    )
+    stale = _since_log(
+        tmp_path, "grind-manual-b.log", "ortus-out1", first_line=None, mtime=now - 5 * 86_400
+    )
+    transcript = tmp_path / "grind-manual-c.log"
+    transcript.write_text('{"type": "system"}\n', encoding="utf-8")
+    os.utime(transcript, (now, now))
+
+    assert _since_beads(tmp_path, [recent, stale], "1d", now) == {"ortus-in1"}
+    from ortus.commands.dream import _run_time
+
+    assert _run_time(transcript) == pytest.approx(now)
+
+
+def test_since_hours_uses_run_start(tmp_path: Path) -> None:
+    now = time.time()
+    inside = _since_log(
+        tmp_path, _run_name(now - 1_800), "ortus-in1", first_line=None, mtime=0.0
+    )
+    outside = _since_log(
+        tmp_path, _run_name(now - 3 * 3_600), "ortus-out1", first_line=None, mtime=now
+    )
+
+    assert _since_beads(tmp_path, [inside, outside], "2h", now) == {"ortus-in1"}
+
+
+def test_since_cutoff_is_inclusive(tmp_path: Path) -> None:
+    from ortus.commands.dream import started_since
+
+    now = float(int(time.time()))
+    edge = _since_log(
+        tmp_path, _run_name(now - 86_400), "ortus-edge", first_line=None, mtime=0.0
+    )
+
+    assert started_since([edge], "1d", now) == [edge]
+    assert started_since([edge], None, now) == [edge]
+
+
+def test_run_time_prefers_name_then_first_line_then_mtime(tmp_path: Path) -> None:
+    from ortus.commands.dream import _run_time
+
+    named_at = float(int(time.time())) - 2 * 86_400
+    line_at = named_at - 86_400
+    mtime_at = named_at - 3 * 86_400
+    named = _since_log(
+        tmp_path, _run_name(named_at), "ortus-a", first_line=line_at, mtime=mtime_at
+    )
+    lined = _since_log(
+        tmp_path, "grind-manual.log", "ortus-b", first_line=line_at, mtime=mtime_at
+    )
+    bare = _since_log(tmp_path, "grind-bare.log", "ortus-c", first_line=None, mtime=mtime_at)
+    empty = tmp_path / "grind-empty.log"
+    empty.write_text("", encoding="utf-8")
+    os.utime(empty, (mtime_at, mtime_at))
+
+    assert _run_time(named) == named_at
+    assert _run_time(lined) == line_at
+    assert _run_time(bare) == mtime_at
+    assert _run_time(empty) == mtime_at
+    assert _run_time(tmp_path / "grind-missing.log") == 0.0
+
+
+def test_newest_runs_orders_named_logs_by_name_stamp(tmp_path: Path) -> None:
+    from ortus.commands.dream import newest_runs
+
+    now = time.time()
+    older = _since_log(
+        tmp_path, _run_name(now - 2 * 86_400), "ortus-a", first_line=now, mtime=now
+    )
+    newer = _since_log(
+        tmp_path, _run_name(now - 86_400), "ortus-b", first_line=0.0, mtime=0.0
+    )
+
+    assert newest_runs([older, newer], 1) == [newer]

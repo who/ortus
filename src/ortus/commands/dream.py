@@ -126,6 +126,9 @@ def _since_seconds(since: str) -> float:
 #: The run id a grind log is named by: `grind-YYYYMMDD-HHMMSS`.
 _RUN_STAMP = re.compile(r"^grind-(\d{8}-\d{6})")
 
+#: The local timestamp a grind log line opens with: `[YYYY-MM-DD HH:MM:SS]`.
+_LINE_STAMP = re.compile(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]")
+
 #: Refusal when both recency filters are given; they disagree on what "recent"
 #: means, so neither silently wins.
 LAST_AND_SINCE = "use --last or --since, not both"
@@ -138,16 +141,66 @@ def _mtime(path: Path) -> float:
         return 0.0
 
 
+def _local_stamp(text: str, layout: str) -> float | None:
+    try:
+        return time.mktime(time.strptime(text, layout))
+    except (ValueError, OverflowError):
+        return None
+
+
+def _first_line_time(path: Path) -> float | None:
+    """The stamp on a log's first line, or None when it carries none.
+
+    Only the first line is read: grind writes its start banner there, and a
+    log that opens with anything else (a transcript's JSON) has no run stamp.
+    """
+
+    try:
+        with path.open(encoding="utf-8", errors="replace") as handle:
+            first = handle.readline()
+    except OSError:
+        return None
+    match = _LINE_STAMP.match(first)
+    if match is None:
+        return None
+    return _local_stamp(match.group(1), "%Y-%m-%d %H:%M:%S")
+
+
 def _run_time(path: Path) -> float:
-    """When a grind run started, from its log name; its mtime when unparseable."""
+    """When a grind run started: its log name, then its first line, then mtime.
+
+    Both `--last` ordering and the `--since` cutoff read this, so the two can
+    never disagree about when a run began. Copying, touching or rewriting a
+    log changes its mtime, so mtime is only the answer for a log carrying no
+    stamp of its own.
+    """
 
     match = _RUN_STAMP.match(path.name)
     if match is not None:
-        try:
-            return time.mktime(time.strptime(match.group(1), "%Y%m%d-%H%M%S"))
-        except (ValueError, OverflowError):
-            pass
-    return _mtime(path)
+        stamped = _local_stamp(match.group(1), "%Y%m%d-%H%M%S")
+        if stamped is not None:
+            return stamped
+    started = _first_line_time(path)
+    return _mtime(path) if started is None else started
+
+
+def _since_cutoff(since: str | None, now: float | None = None) -> float | None:
+    """The earliest run start `--since` keeps, or None without an age window."""
+
+    if since is None:
+        return None
+    return (now or time.time()) - _since_seconds(since)
+
+
+def started_since(
+    paths: list[Path], since: str | None, now: float | None = None
+) -> list[Path]:
+    """The logs whose run started at or after the `--since` cutoff, in order."""
+
+    cutoff = _since_cutoff(since, now)
+    if cutoff is None:
+        return list(paths)
+    return [path for path in paths if _run_time(path) >= cutoff]
 
 
 def newest_runs(paths: list[Path], last: int) -> list[Path]:
@@ -288,8 +341,8 @@ def select_windows(
     matching or not, because the orchestrator reads them all.
     """
 
-    since = settings.get("since")
-    cutoff = None if since is None else (now or time.time()) - _since_seconds(since)
+    cutoff = _since_cutoff(settings.get("since"), now)
+    started: dict[Path, float] = {}
     log_set = {path.expanduser().resolve() for path in logs}
     bead_set = set(beads)
 
@@ -300,10 +353,10 @@ def select_windows(
         if bead_set and window.bead_id not in bead_set:
             return False
         if cutoff is not None:
-            try:
-                if window.log_path.stat().st_mtime < cutoff:
-                    return False
-            except OSError:
+            log_path = window.log_path
+            if log_path not in started:
+                started[log_path] = _run_time(log_path)
+            if started[log_path] < cutoff:
                 return False
         return True
 
@@ -474,7 +527,7 @@ def dream(
         None, help="Repository whose grind logs Dream reads (default: cwd)."
     ),
     since: Optional[str] = typer.Option(
-        None, "--since", help="Only logs modified within this age: <N>d or <N>h."
+        None, "--since", help="Only runs that started within this age: <N>d or <N>h."
     ),
     last: Optional[int] = typer.Option(
         None,
@@ -613,6 +666,7 @@ def dream(
                     given = {path.expanduser().resolve() for path in logs}
                     paths = [path for path in paths if path.resolve() in given]
                 paths = newest_runs(paths, last)
+            paths = started_since(paths, settings["since"])
             output.progress("dream", f"preparing windows from {len(paths)} grind log(s)")
             prepared = _prepare_all(target, paths, settings["cut_bytes"])
             if include_unmerged:

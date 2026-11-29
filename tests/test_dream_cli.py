@@ -130,13 +130,40 @@ def test_select_narrows_by_bead_and_log(repo: Path) -> None:
     assert _dry(repo, "--logs", str(newer), "--beads", "ortus-aaa1")["candidates"] == 0
 
 
-def test_select_since_compares_log_mtime(repo: Path) -> None:
-    old = time.time() - 10 * 86_400
-    os.utime(repo / "logs" / FIXTURE.name, (old, old))
-    _second_log(repo)
+def _run_name(started: float) -> str:
+    return time.strftime("grind-%Y%m%d-%H%M%S.log", time.localtime(started))
 
-    assert _dry(repo, "--since", "2d")["candidates"] == 2
-    assert _dry(repo, "--since", "30d")["candidates"] == 4
+
+def test_since_narrows_logs_before_preparing(repo: Path) -> None:
+    now = time.time()
+    text = FIXTURE.read_text(encoding="utf-8")
+    # Three old runs whose files were just touched, two recent runs whose
+    # files look old; the fixture log itself is named for October.
+    for index in range(3):
+        old = repo / "logs" / _run_name(now - (40 + index) * 86_400)
+        old.write_text(text, encoding="utf-8")
+        os.utime(old, (now, now))
+    for index in range(2):
+        new = repo / "logs" / _run_name(now - (index + 1) * 3_600)
+        new.write_text(
+            text.replace("ortus-aaa1", f"ortus-n{index}a").replace(
+                "ortus-bbb2", f"ortus-n{index}b"
+            ),
+            encoding="utf-8",
+        )
+        stale = now - 90 * 86_400
+        os.utime(new, (stale, stale))
+
+    result = runner.invoke(
+        app, ["dream", str(repo), "--dry-run", "--json", "--since", "1d"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "preparing windows from 2 grind log(s)" in result.stderr
+    summary = json.loads(result.stdout.strip().splitlines()[-1])
+    assert summary["runs_selected"] == 2
+    assert summary["windows_total"] == 4
+    assert summary["candidates"] == 4
     bad = runner.invoke(app, ["dream", str(repo), "--dry-run", "--since", "2w"])
     assert bad.exit_code == 1
 
