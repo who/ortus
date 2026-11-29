@@ -202,7 +202,7 @@ def check_agy_settings(repo: Path) -> CheckResult:
     gap = agy_mcp_registration_gap(repo)
     if gap is None:
         return CheckResult(
-            name, True, f"{repo / AGY_MCP_CONFIG_FILE} registers {AGY_MCP_SERVER}"
+            name, True, f"{AGY_MCP_CONFIG_FILE} registers {AGY_MCP_SERVER}"
         )
     if mode == CodeGraphMode.REQUIRED.value:
         return CheckResult(name, False, f"{gap} — {AGY_MCP_HINT}")

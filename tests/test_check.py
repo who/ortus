@@ -2031,12 +2031,16 @@ def test_check_agy_binary_row_and_no_settings_failure(
     compact = _compact(result.stdout)
     assert "/usr/bin/agy" in compact
     assert "agyprojectconfig" in compact
-    assert ".agents/mcp_config.jsonregisterscodegraph" in compact
+    assert ".agents/mcp_config.json" in compact
+    assert "registerscodegraph" in compact
     assert ".claude/settings.json" not in result.stdout
     rows = {r.name: r for r in check_mod._run_all(repo, "agy")}
     assert rows["agy"].ok
     assert rows[check_mod.AGY_SETTINGS_ROW].ok
     assert rows[check_mod.AGY_SETTINGS_ROW].level == "strict"
+    assert rows[check_mod.AGY_SETTINGS_ROW].message == (
+        ".agents/mcp_config.json registers codegraph"
+    )
 
 
 def test_check_agy_binary_missing_on_path(
