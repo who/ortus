@@ -2206,3 +2206,21 @@ def test_check_agy_codegraph_auto_reports_the_refusal_without_failing(
     assert result.ok, result.message
     assert "auto fallback" in result.message
     assert AGY_CODEGRAPH_REFUSAL in result.message
+
+
+def test_check_claude_settings_passes_on_rendered_settings_with_agy_grant(
+    tmp_path: Path,
+) -> None:
+    """ortus-vwdg AC-7: the agy state grant leaves the settings row passing."""
+    from ortus.core.init_render import RenderContext, render_template
+
+    text = render_template(
+        ".claude/settings.json", RenderContext(prefix="p", project_type="python")
+    )
+    assert json.loads(text)["sandbox"]["filesystem"]["allowWrite"] == [
+        "~/.gemini/antigravity-cli"
+    ]
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / ".claude" / "settings.json").write_text(text, encoding="utf-8")
+    row = check_mod.check_claude_settings(tmp_path)
+    assert row.ok, row.message

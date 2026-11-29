@@ -7,6 +7,8 @@ never invoked.
 from __future__ import annotations
 
 import json
+import os
+import stat
 import sys
 from pathlib import Path
 
@@ -15,10 +17,12 @@ import pytest
 from ortus.core.agent import (
     AGY_WRITE_SETTINGS,
     AgyRunner,
+    agy_cli_log_path,
     compose_worker_prompt,
     make_runner,
 )
 from ortus.core.claude import ReadOnlyExecutionBlocked
+from ortus.core.cost import find_grind_logs, find_plan_logs
 from ortus.core.profiles import AgentProfile, Phase
 from ortus.core.worker_failure import WorkerFailure, classify_worker_failure
 
@@ -36,7 +40,7 @@ def _runner(tmp_path: Path, **env: str) -> tuple[AgyRunner, Path]:
 
 def _launch(tmp_path: Path, **env: str) -> tuple[int, Path, Path]:
     runner, argv_file = _runner(tmp_path, **env)
-    log = tmp_path / "grind.log"
+    log = tmp_path / "grind-20261128-120000.log"
     rc = runner.run("/goal do it", repo=tmp_path, log_path=log, timeout=300)
     return rc, log, argv_file
 
@@ -56,6 +60,7 @@ def test_argv_pins_model_effort_stream_and_timeout(tmp_path: Path) -> None:
     assert pairs["--effort"] == "high"
     assert pairs["--output-format"] == "stream-json"
     assert pairs["--print-timeout"] == "300s"
+    assert pairs["--log-file"] == str(tmp_path / "agy-cli-grind-20261128-120000.log")
     assert json.loads(pairs["--settings"]) == AGY_WRITE_SETTINGS
     assert "--mode" not in argv
     assert "--dangerously-skip-permissions" not in argv
@@ -145,3 +150,84 @@ def test_readonly_refused(tmp_path: Path) -> None:
     with pytest.raises(ReadOnlyExecutionBlocked, match="ortus dream"):
         runner.preflight_readonly(tmp_path)
     assert not argv_file.exists()
+
+
+# --- ortus-vwdg: agy's CLI log lands beside the run log ---------------------
+
+
+def test_log_file_beside_run_log(tmp_path: Path) -> None:
+    rc, log, argv_file = _launch(tmp_path)
+    assert rc == 0
+    argv = json.loads(argv_file.read_text())
+    value = Path(argv[argv.index("--log-file") + 1])
+    assert value.parent == log.parent
+    assert value.name == f"agy-cli-{log.stem}.log"
+    assert value == agy_cli_log_path(log)
+
+
+def test_log_file_parent_created_when_missing(tmp_path: Path) -> None:
+    runner, argv_file = _runner(tmp_path, FAKE_AGY_REQUIRE_WRITABLE_LOG="1")
+    log = tmp_path / "fresh" / "logs" / "grind-x.log"
+    assert runner.run("p", repo=tmp_path, log_path=log) == 0
+    assert agy_cli_log_path(log).is_file()
+
+
+def test_build_argv_without_log_file_emits_none() -> None:
+    assert "--log-file" not in AgyRunner().build_argv("p")
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory modes")
+def test_read_only_home_bare_launch_fails_runner_launch_succeeds(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    home.chmod(stat.S_IRUSR | stat.S_IXUSR)
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    env = {"HOME": str(home), "FAKE_AGY_REQUIRE_WRITABLE_LOG": "1"}
+    try:
+        import subprocess
+
+        bare = subprocess.run(
+            [sys.executable, str(FAKE_AGY), "-p", "x"],
+            env={**os.environ, **env},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert bare.returncode == 1
+        assert "read-only file system" in bare.stderr
+        assert "You are not logged into Antigravity." in bare.stderr
+
+        runner, _ = _runner(tmp_path, **env)
+        log = logs / "grind-20261128-120000.log"
+        assert runner.run("p", repo=tmp_path, log_path=log) == 0
+        agy_log = agy_cli_log_path(log)
+        assert agy_log.parent == logs
+        assert "fake-agy: started" in agy_log.read_text()
+        assert "read-only file system" not in log.read_text()
+    finally:
+        home.chmod(stat.S_IRWXU)
+
+
+def test_no_permission_bypass_and_same_allow_list(tmp_path: Path) -> None:
+    rc, _log, argv_file = _launch(tmp_path)
+    assert rc == 0
+    argv = json.loads(argv_file.read_text())
+    assert "--mode" not in argv
+    assert not [a for a in argv if a.startswith("--dangerously")]
+    assert "--yolo" not in argv and "--always-approve" not in argv
+    settings = json.loads(argv[argv.index("--settings") + 1])
+    assert settings == {"permissions": {"allow": ["command(git)", "command(bd)"]}}
+
+
+def test_agy_log_is_not_a_grind_log(tmp_path: Path) -> None:
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    runner, _ = _runner(tmp_path, FAKE_AGY_REQUIRE_WRITABLE_LOG="1")
+    log = logs / "grind-20261128-120000.log"
+    assert runner.run("p", repo=tmp_path, log_path=log) == 0
+    assert agy_cli_log_path(log).is_file()
+    assert find_grind_logs(tmp_path, newest=0) == (log,)
+    assert find_plan_logs(tmp_path) == ()

@@ -1080,3 +1080,42 @@ def test_rendered_settings_guard_force_push() -> None:
     ):
         assert rule in deny
     assert "Bash(git commit --amend:*)" not in deny
+
+
+# ortus-vwdg — agy keeps its log and state under ~/.gemini/antigravity-cli, so
+# the worker sandbox grants writes to exactly that directory and nothing wider.
+AGY_STATE_GRANT = ["~/.gemini/antigravity-cli"]
+REPO_SETTINGS = Path(__file__).resolve().parent.parent / ".claude" / "settings.json"
+WIDER_GRANTS = {"~", "~/", "~/.gemini", "~/.gemini/", "/tmp", "/tmp/", "/", "$HOME"}
+
+
+def _rendered_settings() -> dict:
+    ctx = RenderContext(prefix="myproj", project_type="python")
+    return json.loads(render_template(".claude/settings.json", ctx))
+
+
+def test_agy_state_write_grant_in_rendered_settings() -> None:
+    sandbox = _rendered_settings()["sandbox"]
+    assert sandbox["filesystem"]["allowWrite"] == AGY_STATE_GRANT
+    assert sandbox["excludedCommands"] == ["bd", "bd *", "ortus", "ortus *"]
+    assert sandbox["enabled"] is True
+    assert sandbox["allowUnsandboxedCommands"] is False
+    assert "allowedDomains" in sandbox["network"]
+
+
+def test_repo_settings_carry_agy_state_grant() -> None:
+    repo = json.loads(REPO_SETTINGS.read_text(encoding="utf-8"))
+    rendered = _rendered_settings()
+    assert repo["sandbox"]["filesystem"]["allowWrite"] == AGY_STATE_GRANT
+    assert (
+        repo["sandbox"]["filesystem"] == rendered["sandbox"]["filesystem"]
+    ), "template and tracked settings drifted"
+
+
+def test_agy_grant_is_no_wider_than_its_directory() -> None:
+    for data in (_rendered_settings(), json.loads(REPO_SETTINGS.read_text())):
+        filesystem = data["sandbox"]["filesystem"]
+        assert set(filesystem) == {"allowWrite"}
+        grants = filesystem["allowWrite"]
+        assert not WIDER_GRANTS & set(grants)
+        assert all(g.rstrip("/") == "~/.gemini/antigravity-cli" for g in grants)

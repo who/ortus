@@ -328,6 +328,21 @@ _AGY_READONLY_REFUSAL = (
 )
 
 
+#: Prefix of agy's own CLI log beside the run log. Never `grind-`, so the
+#: run-log finders do not read agy's log as a grind run.
+AGY_CLI_LOG_PREFIX = "agy-cli-"
+
+
+def agy_cli_log_path(log_path: Path) -> Path:
+    """Where agy writes its CLI log for a run that tees to ``log_path``.
+
+    agy logs under ``$HOME`` by default, which a sandboxed worker cannot
+    write; beside the run log is inside the repository's writable ``logs/``.
+    """
+
+    return log_path.parent / f"{AGY_CLI_LOG_PREFIX}{log_path.stem}.log"
+
+
 def _agy_denied_action(text: str) -> dict[str, str] | None:
     """Return the first soft-denied action this launch's log slice records.
 
@@ -389,6 +404,7 @@ class AgyRunner:
         readonly: bool = False,
         resume: str | None = None,
         timeout: float | None = None,
+        log_file: Path | None = None,
     ) -> list[str]:
         # `fast` has no agy equivalent and `resume` stays a fresh context.
         # Never `--mode` (unavailable on the account) and never a permission
@@ -410,6 +426,8 @@ class AgyRunner:
             "--settings",
             json.dumps(self.settings, separators=(",", ":")),
         ]
+        if log_file is not None:
+            argv.extend(["--log-file", str(log_file)])
         if timeout is not None and timeout > 0:
             # agy rejects a bare number; grind's watchdog stays the authority.
             argv.extend(["--print-timeout", f"{int(math.ceil(timeout))}s"])
@@ -433,8 +451,15 @@ class AgyRunner:
         """Spawn agy, tee output to log_path, and fail a soft-denied launch."""
         if readonly:
             raise ReadOnlyExecutionBlocked(_AGY_READONLY_REFUSAL)
+        agy_log = agy_cli_log_path(log_path)
+        agy_log.parent.mkdir(parents=True, exist_ok=True)
         argv = self.build_argv(
-            prompt, fast=fast, profile=profile, resume=resume, timeout=timeout
+            prompt,
+            fast=fast,
+            profile=profile,
+            resume=resume,
+            timeout=timeout,
+            log_file=agy_log,
         )
         try:
             start = log_path.stat().st_size

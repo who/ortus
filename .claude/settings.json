@@ -39,6 +39,11 @@
       "bd",
       "bd *"
     ],
+    "filesystem": {
+      "allowWrite": [
+        "~/.gemini/antigravity-cli"
+      ]
+    },
     "network": {
       "allowLocalBinding": true,
       "allowManagedDomainsOnly": true,
