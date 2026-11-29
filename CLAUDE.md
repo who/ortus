@@ -162,3 +162,30 @@ bd close <id>         # Complete work
 - NEVER say "ready to push when you are" - YOU must push
 - If push fails, resolve and retry until it succeeds
 <!-- END BEADS INTEGRATION -->
+
+<!-- BEGIN ortus block=pointer schema=1 generated-by=ortus@0.6.1.dev27+g67855ee -->
+## Ortus session rules
+
+Managed by Ortus 0.6.1.dev27+g67855ee. Edit outside the markers freely — `ortus init`
+rewrites only what sits between them, and `ortus check` reports drift.
+
+`AGENTS.md` in this repo is the session contract: read it first, and follow its
+issue-authoring, orchestrator, and session-close sections rather than restating
+them here.
+
+The short version: claim with `bd update <id> --status=in_progress`, do exactly that one issue,
+close it with `bd close <id> --reason "..."`, and push before calling the
+session done.
+
+### CodeGraph
+
+CodeGraph is a prerequisite of this repo, not an enhancement. Search
+with it first, before grep, `rg`, find, or opening files: the
+registered CodeGraph MCP tools (such as `codegraph_explore`) when they
+are available, otherwise `codegraph explore "<symbols or question>"`,
+`codegraph query`, or `codegraph node`. Fall back to grep or `rg` only
+when CodeGraph cannot answer a search, and say so in the work you
+report. A missing CLI, index, or MCP capability is fatal under
+`codegraph = "required"` — stop and report the missing prerequisite
+instead of falling back to a slower search.
+<!-- END ortus block=pointer -->

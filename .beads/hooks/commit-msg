@@ -1,0 +1,6 @@
+#!/bin/sh
+# --- BEGIN ORTUS COMMIT-MSG v1 ---
+if command -v ortus >/dev/null 2>&1; then
+  ortus guard commit-msg "$1" || exit $?
+fi
+# --- END ORTUS COMMIT-MSG v1 ---
