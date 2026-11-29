@@ -219,7 +219,22 @@ def test_no_permission_bypass_and_same_allow_list(tmp_path: Path) -> None:
     assert not [a for a in argv if a.startswith("--dangerously")]
     assert "--yolo" not in argv and "--always-approve" not in argv
     settings = json.loads(argv[argv.index("--settings") + 1])
-    assert settings == {"permissions": {"allow": ["command(git)", "command(bd)"]}}
+    assert settings == {
+        "permissions": {
+            "allow": ["command(git)", "command(bd)", "mcp(codegraph/*)"]
+        }
+    }
+
+
+def test_settings_allow_codegraph_mcp_beside_git_and_bd(tmp_path: Path) -> None:
+    """Headless agy asks before an unconfigured MCP tool and cannot ask, so the
+    CodeGraph server needs its own allow rule for the handshake to happen."""
+    rc, _log, argv_file = _launch(tmp_path)
+    assert rc == 0
+    argv = json.loads(argv_file.read_text())
+    allow = json.loads(argv[argv.index("--settings") + 1])["permissions"]["allow"]
+    assert "mcp(codegraph/*)" in allow
+    assert {"command(git)", "command(bd)"} <= set(allow)
 
 
 def test_agy_log_is_not_a_grind_log(tmp_path: Path) -> None:

@@ -425,3 +425,81 @@ def test_init_backend_all_still_pins_claude_and_skips_agy(tmp_path: Path) -> Non
     assert result.exit_code == 0, (result.stdout or "") + (result.stderr or "")
     assert _ortusrc(target)["backend"] == "claude"
     assert not (target / ".agy").exists()
+
+
+def test_init_backend_agy_mcp_registers_codegraph(tmp_path: Path) -> None:
+    import json
+
+    target = tmp_path / "agy-mcp"
+    result = runner.invoke(app, ["init", str(target), "--backend", "agy"])
+    out = (result.stdout or "") + (result.stderr or "")
+    assert result.exit_code == 0, out
+    data = json.loads((target / ".agents" / "mcp_config.json").read_text())
+    assert data == {
+        "mcpServers": {"codegraph": {"command": "codegraph", "args": ["serve", "--mcp"]}}
+    }
+    assert "created .agents/mcp_config.json mcpServers codegraph" in out
+    assert not (target / ".agy").exists()
+
+
+def test_init_force_agy_mcp_repairs_drift_and_keeps_operator_servers(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    target = tmp_path / "agy-mcp-force"
+    assert runner.invoke(app, ["init", str(target), "--backend", "agy"]).exit_code == 0
+    path = target / ".agents" / "mcp_config.json"
+    path.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "mine": {"command": "my-server"},
+                    "codegraph": {"command": "codegraph", "disabled": True},
+                }
+            }
+        )
+    )
+    result = runner.invoke(app, ["init", str(target), "--force"])
+    out = (result.stdout or "") + (result.stderr or "")
+    assert result.exit_code == 0, out
+    servers = json.loads(path.read_text())["mcpServers"]
+    assert servers["mine"] == {"command": "my-server"}
+    assert servers["codegraph"] == {"command": "codegraph", "args": ["serve", "--mcp"]}
+    assert "updated .agents/mcp_config.json mcpServers codegraph" in out
+    before = path.read_text()
+    again = runner.invoke(app, ["init", str(target), "--force"])
+    assert again.exit_code == 0
+    assert path.read_text() == before
+    assert ".agents/mcp_config.json mcpServers codegraph already current" in (
+        (again.stdout or "") + (again.stderr or "")
+    )
+
+
+def test_init_backend_agy_mcp_off_writes_no_entry(tmp_path: Path) -> None:
+    target = tmp_path / "agy-mcp-off"
+    result = runner.invoke(
+        app, ["init", str(target), "--backend", "agy", "--codegraph", "off"]
+    )
+    assert result.exit_code == 0, (result.stdout or "") + (result.stderr or "")
+    assert not (target / ".agents" / "mcp_config.json").exists()
+
+
+def test_init_backend_all_writes_no_agy_mcp_entry(tmp_path: Path) -> None:
+    target = tmp_path / "all-agy-mcp"
+    result = runner.invoke(app, ["init", str(target), "--backend", "all"])
+    assert result.exit_code == 0, (result.stdout or "") + (result.stderr or "")
+    assert _ortusrc(target)["backend"] == "claude"
+    assert not (target / ".agents" / "mcp_config.json").exists()
+
+
+def test_init_backend_agy_mcp_refuses_a_malformed_file_before_writing(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "agy-mcp-bad"
+    (target / ".agents").mkdir(parents=True)
+    (target / ".agents" / "mcp_config.json").write_text("{not json")
+    result = runner.invoke(app, ["init", str(target), "--backend", "agy"])
+    assert result.exit_code == 1
+    assert "mcp_config.json" in (result.stdout or "") + (result.stderr or "")
+    assert not (target / ".ortusrc").exists()

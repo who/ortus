@@ -9,12 +9,32 @@ second spends a real call and is reserved for `ortus check --backend agy`.
 from __future__ import annotations
 
 import subprocess
+from typing import Any
 
 SIGN_IN_REMEDIATION = "run agy once in a terminal and sign in"
 PLAN_REMEDIATION = (
     "the account may not be on Google AI Pro or Ultra; pick a listed model "
     "with profiles.agy.<phase>.model"
 )
+
+
+#: agy's workspace MCP file. agy reads `.agents/` from the workspace folder up
+#: to the repository root, so this file is the project-scoped registration a
+#: headless worker launched in the repo picks up without any trust grant.
+AGY_MCP_CONFIG_FILE = ".agents/mcp_config.json"
+#: The server name Ortus owns under `mcpServers` in that file. agy presents
+#: every MCP tool through one `call_mcp_tool` step that names this server.
+AGY_MCP_SERVER = "codegraph"
+
+
+def agy_mcp_entry() -> dict[str, Any]:
+    """The `mcpServers.<AGY_MCP_SERVER>` entry of `.agents/mcp_config.json`.
+
+    A stdio server agy launches itself, named by the bare `codegraph`
+    executable so the file stays portable across machines. A fresh dict each
+    call: callers merge it into a document they go on to mutate.
+    """
+    return {"command": "codegraph", "args": ["serve", "--mcp"]}
 
 
 class AgyPreflightError(RuntimeError):

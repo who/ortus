@@ -204,8 +204,8 @@ model does not define.
 Under `agy`, `profiles.agy.<phase>` takes a `model` and a `reasoning_effort`
 of `low`, `medium`, `high`, or `xhigh`, forwarded as `agy --model` and
 `--effort`. When the profile leaves them unset, every agy launch pins
-`gemini-4-neon` at `high`. agy refuses `codegraph = "required"`, so a
-repository grinding on it sets `codegraph = "auto"` or `"off"`. See
+`gemini-4-neon` at `high`. agy honors `codegraph = "required"` through the
+CodeGraph entry `ortus init` writes to `.agents/mcp_config.json`. See
 [agy](backends.md#agy-antigravity-cli).
 
 `ortus plan` accepts `--model` and `--reasoning-effort`; `ortus grind` accepts

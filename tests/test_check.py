@@ -1997,7 +1997,17 @@ def _healthy_agy_repo(tmp_path: Path) -> Path:
     (repo / ".codegraph").mkdir()
     (repo / ".ortusrc").write_text('backend = "agy"\n')
     _healthy_agent_files(repo)
+    _register_agy_codegraph(repo)
     return repo
+
+
+def _register_agy_codegraph(repo: Path, entry: dict | None = None) -> None:
+    from ortus.core.agy_backend import AGY_MCP_CONFIG_FILE, agy_mcp_entry
+
+    path = repo / AGY_MCP_CONFIG_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    server = agy_mcp_entry() if entry is None else entry
+    path.write_text(json.dumps({"mcpServers": {"codegraph": server}}))
 
 
 def test_check_agy_binary_row_and_no_settings_failure(
@@ -2021,7 +2031,7 @@ def test_check_agy_binary_row_and_no_settings_failure(
     compact = _compact(result.stdout)
     assert "/usr/bin/agy" in compact
     assert "agyprojectconfig" in compact
-    assert "noneneeded—agyreadsAGENTS.md" in compact
+    assert ".agents/mcp_config.jsonregisterscodegraph" in compact
     assert ".claude/settings.json" not in result.stdout
     rows = {r.name: r for r in check_mod._run_all(repo, "agy")}
     assert rows["agy"].ok
@@ -2175,13 +2185,24 @@ def test_check_agy_rows_skip_when_binary_missing(
     assert rows[check_mod.AGY_MODEL_ROW].message == "skipped: agy not on PATH"
 
 
-def test_check_agy_codegraph_required_fails_with_the_refusal(
+def test_check_agy_codegraph_required_passes_with_the_registration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """agy has no CodeGraph registration, so `required` fails plainly."""
-    from ortus.core.codegraph import AGY_CODEGRAPH_REFUSAL
-
     repo = _healthy_agy_repo(tmp_path)
+    (repo / ".ortusrc").write_text('backend = "agy"\ncodegraph = "required"\n')
+    _all_binaries_present(monkeypatch)
+    _fake_sandbox_ok(monkeypatch)
+    result = check_mod.check_codegraph(repo, "agy")
+    assert result.ok, result.message
+    assert "MCP=codegraph server registered" in result.message
+    assert "not wired" not in result.message
+
+
+def test_check_agy_codegraph_required_fails_without_the_registration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _healthy_agy_repo(tmp_path)
+    (repo / ".agents" / "mcp_config.json").unlink()
     (repo / ".ortusrc").write_text('backend = "agy"\ncodegraph = "required"\n')
     _all_binaries_present(monkeypatch)
     _fake_sandbox_ok(monkeypatch)
@@ -2189,23 +2210,50 @@ def test_check_agy_codegraph_required_fails_with_the_refusal(
     assert not result.ok
     assert "CLI=ok" in result.message
     assert "index=present" in result.message
-    assert AGY_CODEGRAPH_REFUSAL in result.message
-    assert "codegraph server registered" not in result.message
+    assert ".agents/mcp_config.json does not register a codegraph MCP server" in result.message
+    assert "ortus init --force --backend agy" in result.message
+    settings = check_mod.check_agy_settings(repo)
+    assert not settings.ok
+    assert ".agents/mcp_config.json" in settings.message
 
 
-def test_check_agy_codegraph_auto_reports_the_refusal_without_failing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_check_agy_settings_fails_on_a_disabled_entry_under_required(
+    tmp_path: Path,
 ) -> None:
-    from ortus.core.codegraph import AGY_CODEGRAPH_REFUSAL
+    from ortus.core.agy_backend import agy_mcp_entry
 
     repo = _healthy_agy_repo(tmp_path)
+    _register_agy_codegraph(repo, {**agy_mcp_entry(), "disabled": True})
+    (repo / ".ortusrc").write_text('backend = "agy"\ncodegraph = "required"\n')
+    settings = check_mod.check_agy_settings(repo)
+    assert not settings.ok
+    assert "disabled: true" in settings.message
+
+
+def test_check_agy_codegraph_auto_reports_the_gap_without_failing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _healthy_agy_repo(tmp_path)
+    (repo / ".agents" / "mcp_config.json").unlink()
     (repo / ".ortusrc").write_text('backend = "agy"\ncodegraph = "auto"\n')
     _all_binaries_present(monkeypatch)
     _fake_sandbox_ok(monkeypatch)
     result = check_mod.check_codegraph(repo, "agy")
     assert result.ok, result.message
     assert "auto fallback" in result.message
-    assert AGY_CODEGRAPH_REFUSAL in result.message
+    assert ".agents/mcp_config.json" in result.message
+    settings = check_mod.check_agy_settings(repo)
+    assert settings.ok
+    assert "auto fallback" in settings.message
+
+
+def test_check_agy_settings_needs_nothing_under_codegraph_off(tmp_path: Path) -> None:
+    repo = _healthy_agy_repo(tmp_path)
+    (repo / ".agents" / "mcp_config.json").unlink()
+    (repo / ".ortusrc").write_text('backend = "agy"\ncodegraph = "off"\n')
+    settings = check_mod.check_agy_settings(repo)
+    assert settings.ok
+    assert "codegraph=off" in settings.message
 
 
 def test_check_claude_settings_passes_on_rendered_settings_with_agy_grant(

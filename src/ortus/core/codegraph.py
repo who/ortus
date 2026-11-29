@@ -18,18 +18,12 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Iterable
 
-from ortus.core.init_render import read_opencode_config
+from ortus.core.agy_backend import AGY_MCP_CONFIG_FILE, AGY_MCP_SERVER
+from ortus.core.init_render import read_agy_mcp_config, read_opencode_config
 from ortus.core.local_backend import LOCAL_TABLE_BACKENDS, OPENCODE_CONFIG_FILE
 
 MCP_ORIENT_QUERY = "orient to this repository"
 MCP_RPC_TIMEOUT = 20.0
-
-#: Why a CodeGraph policy of `required` cannot be met on the agy backend.
-AGY_CODEGRAPH_REFUSAL = (
-    "CodeGraph is not wired for the agy backend yet; "
-    'set codegraph = "auto" or "off" in .ortusrc'
-)
-
 
 SCHEMA_VERSION = 1
 MAX_EVENTS = 50
@@ -179,6 +173,32 @@ def opencode_mcp_registration_gap(repo: Path) -> str | None:
     return None
 
 
+def agy_mcp_registration_gap(repo: Path) -> str | None:
+    """Why project ``.agents/mcp_config.json`` gives agy no CodeGraph server, or None.
+
+    agy launches the stdio servers of its workspace ``mcpServers`` map itself
+    and exposes them through one ``call_mcp_tool`` step, so that entry is the
+    whole project registration. The operator's global agy file is neither
+    read nor counted: availability must not depend on one machine's home
+    directory. A missing file, an unreadable one, a missing entry, and
+    ``disabled: true`` each read as unregistered with their own reason.
+    """
+    try:
+        data = read_agy_mcp_config(repo)
+    except ValueError as exc:
+        return str(exc)
+    servers = (data or {}).get("mcpServers")
+    entry = servers.get(AGY_MCP_SERVER) if isinstance(servers, dict) else None
+    if not isinstance(entry, dict):
+        return f"{AGY_MCP_CONFIG_FILE} does not register a codegraph MCP server"
+    if entry.get("disabled") is True:
+        return (
+            f"{AGY_MCP_CONFIG_FILE} registers the codegraph MCP server "
+            "with disabled: true"
+        )
+    return None
+
+
 class CodeGraphAdapter:
     """Outer-process adapter; replaceable with a fake in command tests."""
 
@@ -213,12 +233,13 @@ class CodeGraphAdapter:
             registration = opencode_mcp_registration_gap(repo)
             available = index and cli and registration is None
         elif backend == "agy":
-            # No CodeGraph MCP registration is wired for agy yet, so a worker
-            # would hold no CodeGraph tool. Unavailable before any claim:
-            # `required` refuses with the reason, `auto` runs without it.
+            # File-backed project registration in `.agents/mcp_config.json`,
+            # checked before any claim as for opencode: a worker launched
+            # without the entry holds no CodeGraph tool and could only fail
+            # its handshake after the claim was spent.
             capability = None
-            registration = AGY_CODEGRAPH_REFUSAL
-            available = False
+            registration = agy_mcp_registration_gap(repo)
+            available = index and cli and registration is None
         elif backend == "grok":
             # File-backed project registration in `.grok/config.toml`; the
             # runner grows no `-c` overrides.
@@ -405,7 +426,7 @@ def parse_transcript(
     probe: CodeGraphProbe,
     start_offset: int = 0,
 ) -> CodeGraphSummary:
-    """Normalize Claude/Codex/Grok/opencode JSONL CodeGraph calls without retaining payloads."""
+    """Normalize Claude/Codex/Grok/opencode/agy JSONL CodeGraph calls without retaining payloads."""
     summary = CodeGraphSummary(phase.value, probe)
     if probe.mode is CodeGraphMode.OFF:
         summary.fallbacks.append("disabled by policy")
@@ -528,8 +549,11 @@ def _hit(result: object) -> bool:
 
 
 def _tool_records(obj: object) -> Iterable[tuple[str, str, object, object, object]]:
-    """Yield id/name/arguments/result/error across the Claude, Codex, Grok, and opencode schemas."""
+    """Yield id/name/arguments/result/error across the Claude, Codex, Grok, opencode, and agy schemas."""
     if not isinstance(obj, dict):
+        return
+    if obj.get("event") == "step_update":
+        yield from _agy_tool_records(obj.get("step_update"))
         return
     kind = obj.get("type")
     if kind == "assistant":
@@ -595,6 +619,42 @@ def _tool_records(obj: object) -> Iterable[tuple[str, str, object, object, objec
             raw_out if status == "completed" else None,
             raw_out if status in ("failed", "error") else None,
         )
+
+
+def _agy_tool_records(
+    step: object,
+) -> Iterable[tuple[str, str, object, object, object]]:
+    """One agy `--output-format stream-json` tool step as a tool record.
+
+    agy reports every MCP call as a `call_mcp_tool` step whose parameters
+    name the server and tool (`ServerName`, `ToolName`, `Arguments`), first
+    `ACTIVE` and then `DONE` with the tool's `output`; an `ERROR` step is the
+    failed call. The server and tool are joined as `<server>.<tool>`, so a
+    built-in step whose parameters merely mention codegraph (a `read_file`
+    of the tool's schema) is never counted as a call.
+    """
+    if not isinstance(step, dict) or step.get("step_type") != "tool":
+        return
+    info = step.get("tool_info")
+    info = info if isinstance(info, dict) else {}
+    params = info.get("parameters")
+    params = params if isinstance(params, dict) else {}
+    name = str(step.get("tool_name") or info.get("name") or "")
+    arguments: object = params
+    if name == "call_mcp_tool":
+        server = str(params.get("ServerName") or "")
+        tool = str(params.get("ToolName") or "")
+        name = f"{server}.{tool}" if server else tool
+        arguments = params.get("Arguments")
+    state = step.get("state")
+    output = info.get("output")
+    if state == "DONE":
+        result: object = "" if output is None else output
+    else:
+        result = None
+    error = (output or "error") if state == "ERROR" else None
+    tool_id = f"{step.get('conversation_id', '')}:{step.get('step_index', '')}"
+    yield tool_id, name, arguments, result, error
 
 
 def _grok_tool_name_and_input(obj: dict[str, Any]) -> tuple[str, object]:

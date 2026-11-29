@@ -94,14 +94,15 @@ described under [agy](#agy-antigravity-cli) is the whole grant.
 `agy` is opt-in and never the default: not in code, not from `ortus init`, and
 not in any `.ortusrc` Ortus writes. Select it with `--backend agy` or
 `backend = "agy"`. `ortus init . --backend agy` pins it without writing a
-settings directory, because agy reads `AGENTS.md`.
+settings directory, because agy reads `AGENTS.md`; the one project file it
+merges is the CodeGraph entry in `.agents/mcp_config.json`.
 
 The worker is one headless `/goal` session per bead, built as:
 
 ```bash
 agy -p '/goal …' --model gemini-4-neon --effort high \
   --output-format stream-json \
-  --settings '{"permissions":{"allow":["command(git)","command(bd)"]}}' \
+  --settings '{"permissions":{"allow":["command(git)","command(bd)","mcp(codegraph/*)"]}}' \
   --print-timeout <seconds>s
 ```
 
@@ -118,9 +119,13 @@ the `permission_denied` failure class rather than read as success.
   starts a fresh context.
 - **Read-only phases.** agy has no proven read-only posture, so a read-only
   launch is refused: `ortus dream` does not run on agy. Run it on Claude.
-- **CodeGraph.** No CodeGraph MCP registration is wired for agy yet, so
-  `codegraph = "required"` refuses to launch on it. Set `codegraph = "auto"`
-  or `"off"` in `.ortusrc`.
+- **CodeGraph.** `ortus init --backend agy` owns `mcpServers.codegraph` in
+  the workspace file `.agents/mcp_config.json` (`codegraph serve --mcp`),
+  keeping every other server in it, and the allow rule `mcp(codegraph/*)`
+  lets the headless worker call its tools. `codegraph = "required"` passes
+  when the CLI, the `.codegraph/` index and that entry are present, and
+  refuses naming the file when the entry is missing or `"disabled": true`.
+  Ortus neither reads nor edits the global `~/.gemini/config/mcp_config.json`.
 - **Preflight.** Grind runs `agy models` and checks that the pinned slug is
   listed. `ortus check --backend agy` also makes one tiny signed-in call.
 - **Costs.** `ortus cost` prices agy tokens at list price. The agy CLI bills

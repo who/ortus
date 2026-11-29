@@ -43,13 +43,16 @@ from ortus.core.agent_files import (
     render_block,
 )
 from ortus.core.agy_backend import (
+    AGY_MCP_CONFIG_FILE,
+    AGY_MCP_SERVER,
     AgyPreflightError,
+    agy_mcp_entry,
     pinned_model_slug,
     probe_agy_models,
     probe_agy_signed_in,
 )
 from ortus.core.claude import ClaudeRunner, ReadOnlyExecutionBlocked
-from ortus.core.codegraph import AGY_CODEGRAPH_REFUSAL, CodeGraphMode
+from ortus.core.codegraph import CodeGraphMode, agy_mcp_registration_gap
 from ortus.core.config import (
     DEFAULT_CODEGRAPH_MODE,
     DEFAULT_VERIFICATION_MODE,
@@ -150,8 +153,15 @@ def _binary_check(
     return CheckResult(name, True, f"{path} — {line}")
 
 
-#: The settings row agy earns in place of a config-file check.
+#: The settings row agy earns: its workspace MCP registration.
 AGY_SETTINGS_ROW = "agy project config"
+#: How to repair a missing or drifted agy registration: re-init, or paste the
+#: entry init writes.
+AGY_MCP_HINT = (
+    "run `ortus init --force --backend agy`, or add to "
+    f'{AGY_MCP_CONFIG_FILE}: "mcpServers": '
+    f"{json.dumps({AGY_MCP_SERVER: agy_mcp_entry()})}"
+)
 #: The rows `ortus check --backend agy` adds after its binary row.
 AGY_MODEL_ROW = "agy model"
 AGY_SIGNIN_ROW = "agy signed in"
@@ -178,8 +188,25 @@ def check_agy() -> CheckResult:
 
 
 def check_agy_settings(repo: Path) -> CheckResult:
-    """agy has no project config to verify: it reads `AGENTS.md`."""
-    return CheckResult(AGY_SETTINGS_ROW, True, "none needed — agy reads AGENTS.md")
+    """`.agents/mcp_config.json` registers the CodeGraph server for agy.
+
+    That entry is agy's only project config Ortus owns; instructions come
+    from `AGENTS.md`. Under `off` nothing is needed. Under `required` a gap
+    fails the row, because the probe refuses the run for the same gap; under
+    `auto` it passes with the fallback named, as the codegraph row does.
+    """
+    name = AGY_SETTINGS_ROW
+    mode = _repo_codegraph_mode(repo)
+    if mode == CodeGraphMode.OFF.value:
+        return CheckResult(name, True, "none needed — codegraph=off; agy reads AGENTS.md")
+    gap = agy_mcp_registration_gap(repo)
+    if gap is None:
+        return CheckResult(
+            name, True, f"{repo / AGY_MCP_CONFIG_FILE} registers {AGY_MCP_SERVER}"
+        )
+    if mode == CodeGraphMode.REQUIRED.value:
+        return CheckResult(name, False, f"{gap} — {AGY_MCP_HINT}")
+    return CheckResult(name, True, f"{gap} — auto fallback; {AGY_MCP_HINT}")
 
 
 def check_opencode() -> CheckResult:
@@ -1172,8 +1199,13 @@ def check_codegraph(repo: Path, backend: str = "claude") -> CheckResult:
         registered = cli.ok and index
         registration = "injected per child by ortus" if registered else "needs CLI + index"
     elif backend == "agy":
-        registered = False
-        registration = f"not registered — {AGY_CODEGRAPH_REFUSAL}"
+        agy_gap = agy_mcp_registration_gap(repo)
+        registered = agy_gap is None
+        registration = (
+            "codegraph server registered"
+            if registered
+            else f"not registered — {agy_gap} — {AGY_MCP_HINT}"
+        )
     elif backend == "grok":
         registered = _grok_mcp_registered(repo)
         registration = (
@@ -1201,10 +1233,11 @@ def check_codegraph(repo: Path, backend: str = "claude") -> CheckResult:
         missing.append(f"CLI: {cli.message} — {CODEGRAPH_INSTALL_HINT}")
     if not index:
         missing.append(f"index .codegraph/ missing — {CODEGRAPH_INDEX_HINT}")
-    if backend == "agy":
-        # Unlike an unread Claude scope, agy has no registration to find: the
-        # worker would hold no CodeGraph tool, so `required` fails plainly.
-        missing.append(AGY_CODEGRAPH_REFUSAL)
+    if backend == "agy" and not registered:
+        # Unlike an unread Claude scope, agy's project file is the whole
+        # registration and the probe refuses the run without it, so the gap
+        # is a missing prerequisite here too.
+        missing.append(f"{AGY_MCP_CONFIG_FILE} has no enabled codegraph server")
 
     detail = (
         f"mode={mode.value}; CLI={'ok' if cli.ok else 'missing'}; "

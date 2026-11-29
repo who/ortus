@@ -592,3 +592,72 @@ def test_grok_probe_ignores_opencode_registration(
         probe = CodeGraphAdapter().probe(tmp_path, CodeGraphMode.REQUIRED, backend=backend)
         assert probe.available, backend
         assert probe.reason is None, backend
+
+
+def test_agy_call_mcp_tool_step_counts_as_handshake(tmp_path: Path) -> None:
+    """A real agy stream-json run: one `call_mcp_tool` step on the codegraph server."""
+    summary = parse_transcript(
+        FIXTURES / "agy-stream-codegraph.jsonl",
+        phase=CodeGraphPhase.IMPLEMENTATION,
+        probe=_available(CodeGraphMode.REQUIRED),
+    )
+    # The `read_file` of the tool's schema file mentions codegraph only in its
+    # path, and the ACTIVE step is folded into its DONE step: one event.
+    assert [event.tool for event in summary.events] == ["codegraph.codegraph_explore"]
+    assert summary.events[0].query == "repository architecture entry points main modules"
+    assert summary.events[0].success
+    assert summary.capability_observed
+    require_handshake(summary)
+    journal = tmp_path / "journal.jsonl"
+    append_normalized(journal, summary)
+    assert "No relevant code found" not in journal.read_text()
+
+
+def test_agy_stream_without_a_codegraph_step_fails_the_handshake() -> None:
+    summary = parse_transcript(
+        FIXTURES / "agy-stream-tools.jsonl",
+        phase=CodeGraphPhase.IMPLEMENTATION,
+        probe=_available(CodeGraphMode.REQUIRED),
+    )
+    assert summary.events == []
+    assert "agent MCP capability handshake not observed" in summary.fallbacks
+    with pytest.raises(CodeGraphUnavailable):
+        require_handshake(summary)
+
+
+def test_agy_errored_codegraph_step_is_not_a_handshake(tmp_path: Path) -> None:
+    def step(state: str, **extra: object) -> str:
+        info = {
+            "name": "call_mcp_tool",
+            "parameters": {
+                "Arguments": {"query": "orient"},
+                "ServerName": "codegraph",
+                "ToolName": "codegraph_explore",
+            },
+            **extra,
+        }
+        return json.dumps(
+            {
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": "c",
+                    "step_index": 4,
+                    "state": state,
+                    "step_type": "tool",
+                    "tool_name": "call_mcp_tool",
+                    "tool_info": info,
+                },
+            }
+        )
+
+    transcript = tmp_path / "agy-failed.jsonl"
+    transcript.write_text(step("ACTIVE") + "\n" + step("ERROR", output="server exited") + "\n")
+    summary = parse_transcript(
+        transcript,
+        phase=CodeGraphPhase.IMPLEMENTATION,
+        probe=_available(CodeGraphMode.REQUIRED),
+    )
+    assert [event.success for event in summary.events] == [False]
+    assert "codegraph.codegraph_explore: tool error" in summary.fallbacks
+    with pytest.raises(CodeGraphUnavailable):
+        require_handshake(summary)

@@ -1119,3 +1119,76 @@ def test_agy_grant_is_no_wider_than_its_directory() -> None:
         grants = filesystem["allowWrite"]
         assert not WIDER_GRANTS & set(grants)
         assert all(g.rstrip("/") == "~/.gemini/antigravity-cli" for g in grants)
+
+
+# ortus-v1gc — agy reads the codegraph server from `.agents/mcp_config.json`.
+
+
+def test_merge_agy_mcp_config_creates_the_file(tmp_path: Path) -> None:
+    from ortus.core.agy_backend import AGY_MCP_CONFIG_FILE, agy_mcp_entry
+    from ortus.core.init_render import merge_agy_mcp_config
+
+    assert merge_agy_mcp_config(tmp_path) is BlockOutcome.CREATED
+    data = json.loads((tmp_path / AGY_MCP_CONFIG_FILE).read_text())
+    assert data == {"mcpServers": {"codegraph": agy_mcp_entry()}}
+    assert agy_mcp_entry() == {"command": "codegraph", "args": ["serve", "--mcp"]}
+
+
+def test_merge_agy_mcp_config_writes_nothing_when_current(tmp_path: Path) -> None:
+    from ortus.core.agy_backend import AGY_MCP_CONFIG_FILE
+    from ortus.core.init_render import merge_agy_mcp_config
+
+    path = tmp_path / AGY_MCP_CONFIG_FILE
+    path.parent.mkdir()
+    hand = '{"mcpServers": {"codegraph": {"command": "codegraph",\n  "args": ["serve", "--mcp"]}}}'
+    path.write_text(hand)
+    assert merge_agy_mcp_config(tmp_path) is BlockOutcome.UNCHANGED
+    assert path.read_text() == hand
+
+
+def test_merge_agy_mcp_config_rewrites_drift_and_keeps_operator_servers(
+    tmp_path: Path,
+) -> None:
+    from ortus.core.agy_backend import AGY_MCP_CONFIG_FILE, agy_mcp_entry
+    from ortus.core.init_render import merge_agy_mcp_config
+
+    path = tmp_path / AGY_MCP_CONFIG_FILE
+    path.parent.mkdir()
+    path.write_text(
+        json.dumps(
+            {
+                "theme": "dark",
+                "mcpServers": {
+                    "mine": {"command": "my-server"},
+                    "codegraph": {"command": "codegraph", "disabled": True},
+                },
+            }
+        )
+    )
+    assert merge_agy_mcp_config(tmp_path) is BlockOutcome.UPDATED
+    data = json.loads(path.read_text())
+    assert data["theme"] == "dark"
+    assert list(data["mcpServers"]) == ["mine", "codegraph"]
+    assert data["mcpServers"]["mine"] == {"command": "my-server"}
+    assert data["mcpServers"]["codegraph"] == agy_mcp_entry()
+
+
+def test_merge_agy_mcp_config_off_writes_nothing(tmp_path: Path) -> None:
+    from ortus.core.agy_backend import AGY_MCP_CONFIG_FILE
+    from ortus.core.init_render import merge_agy_mcp_config
+
+    assert merge_agy_mcp_config(tmp_path, register_codegraph=False) is None
+    assert not (tmp_path / AGY_MCP_CONFIG_FILE).exists()
+
+
+@pytest.mark.parametrize("text", ["{not json", "[1, 2]", '{"mcpServers": []}'])
+def test_merge_agy_mcp_config_refuses_a_malformed_file(tmp_path: Path, text: str) -> None:
+    from ortus.core.agy_backend import AGY_MCP_CONFIG_FILE
+    from ortus.core.init_render import merge_agy_mcp_config
+
+    path = tmp_path / AGY_MCP_CONFIG_FILE
+    path.parent.mkdir()
+    path.write_text(text)
+    with pytest.raises(ValueError, match="mcp_config.json"):
+        merge_agy_mcp_config(tmp_path)
+    assert path.read_text() == text

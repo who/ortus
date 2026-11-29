@@ -312,8 +312,12 @@ AGY_DEFAULT_MODEL = "gemini-4-neon"
 AGY_DEFAULT_EFFORT = "high"
 #: The per-launch allow list a write worker needs to session-close: headless
 #: agy cannot prompt, so a tool outside this list is soft-denied with exit 0.
+#: An unconfigured MCP tool defaults to Ask, so the CodeGraph server's tools
+#: need their own rule for the handshake to happen at all.
 AGY_WRITE_SETTINGS: dict[str, Any] = {
-    "permissions": {"allow": ["command(git)", "command(bd)"]}
+    "permissions": {
+        "allow": ["command(git)", "command(bd)", "mcp(codegraph/*)"]
+    }
 }
 #: The line appended to the log when a launch was soft-denied; the failure
 #: taxonomy matches its prefix and files the window as ``permission_denied``.
@@ -392,7 +396,11 @@ class AgyRunner:
     )
 
     def configure_codegraph(self, capability: CodeGraphCapability | None) -> None:
-        """Store the outer probe result; agy CodeGraph wiring is out of scope."""
+        """Store the outer probe result; agy needs no per-launch wiring.
+
+        The server is registered in the project's `.agents/mcp_config.json`,
+        which agy reads itself, and `AGY_WRITE_SETTINGS` allows its tools.
+        """
         self.codegraph = capability
 
     def build_argv(

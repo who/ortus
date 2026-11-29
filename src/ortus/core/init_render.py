@@ -18,6 +18,7 @@ from jinja2 import Environment, StrictUndefined
 
 from ortus import __version__ as ORTUS_VERSION
 from ortus.core.agent_files import BlockOutcome, apply_hash_block
+from ortus.core.agy_backend import AGY_MCP_CONFIG_FILE, AGY_MCP_SERVER, agy_mcp_entry
 from ortus.core.config import DEFAULT_CODEGRAPH_MODE
 from ortus.core.local_backend import (
     DEFAULT_LOCAL_BASE_URL,
@@ -388,3 +389,55 @@ def merge_opencode_config(
             json.dumps(data, indent=2) + "\n", encoding="utf-8"
         )
     return merge
+
+
+def read_agy_mcp_config(target: Path) -> dict[str, Any] | None:
+    """The parsed `target/.agents/mcp_config.json`, or None when absent or empty.
+
+    Raises `ValueError` naming the file when it is not a JSON object or its
+    `mcpServers` key is not one, for the same reason `read_opencode_config`
+    does: init refuses a file it could only clobber, before writing anything.
+    """
+    path = target / AGY_MCP_CONFIG_FILE
+    if not path.is_file():
+        return None
+    text = path.read_text(encoding="utf-8")
+    if not text.strip():
+        return None
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{path} is not valid JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} is not a JSON object")
+    servers = data.get("mcpServers")
+    if servers is not None and not isinstance(servers, dict):
+        raise ValueError(f'{path}: "mcpServers" is not a JSON object')
+    return data
+
+
+def merge_agy_mcp_config(
+    target: Path, *, register_codegraph: bool = True
+) -> BlockOutcome | None:
+    """Own `mcpServers.codegraph` in `target/.agents/mcp_config.json`.
+
+    The same keyed merge `merge_opencode_config` does for opencode: the file
+    is created when absent, the one entry is rewritten when it differs (a
+    `"disabled": true` entry included), every other key and server is left
+    as it was, and nothing is written when the entry is already current.
+    `register_codegraph` false (the repo's CodeGraph policy is `off`) returns
+    None without reading or writing the file, an operator's own entry kept.
+    """
+    if not register_codegraph:
+        return None
+    existing = read_agy_mcp_config(target)
+    data: dict[str, Any] = {} if existing is None else existing
+    servers = data.setdefault("mcpServers", {})
+    entry = agy_mcp_entry()
+    if servers.get(AGY_MCP_SERVER) == entry:
+        return BlockOutcome.UNCHANGED
+    servers[AGY_MCP_SERVER] = entry
+    path = target / AGY_MCP_CONFIG_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return BlockOutcome.CREATED if existing is None else BlockOutcome.UPDATED

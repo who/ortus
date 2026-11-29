@@ -13,6 +13,7 @@ import typer
 
 from ortus.core import output
 from ortus.core.agent import BACKEND_BINARIES, BACKENDS
+from ortus.core.agy_backend import AGY_MCP_CONFIG_FILE, AGY_MCP_SERVER
 from ortus.core.agent_files import (
     MANAGED_FILES,
     AgentFileError,
@@ -42,8 +43,10 @@ from ortus.core.init_render import (
     PACKAGE_MANAGER_DEFAULTS,
     PROJECT_TYPES,
     RenderContext,
+    merge_agy_mcp_config,
     merge_gitignore,
     merge_opencode_config,
+    read_agy_mcp_config,
     read_opencode_config,
     render_all,
 )
@@ -325,8 +328,9 @@ PROVISIONABLE_BACKENDS: tuple[str, ...] = tuple(
     b for b in BACKENDS if b in BACKEND_TEMPLATES
 )
 #: The backends `ortus init --backend <name>` can pin as the run backend.
-#: Every provisionable backend, plus those with no project config at all:
-#: `agy` reads `AGENTS.md`, so pinning it writes no settings directory.
+#: Every provisionable backend, plus those with no rendered project config:
+#: `agy` reads `AGENTS.md` and gets only a merged `.agents/mcp_config.json`
+#: entry, so pinning it writes no settings directory.
 INIT_BACKENDS: tuple[str, ...] = PROVISIONABLE_BACKENDS + tuple(
     b for b in BACKENDS if b not in BACKEND_TEMPLATES
 )
@@ -728,6 +732,9 @@ def _probe_local_server(local: LocalConfig) -> None:
 OPENCODE_REPAIR_HINT = (
     f"repair {OPENCODE_CONFIG_FILE} by hand (or delete it), then re-run ortus init"
 )
+AGY_MCP_REPAIR_HINT = (
+    f"repair {AGY_MCP_CONFIG_FILE} by hand (or delete it), then re-run ortus init"
+)
 
 
 def _require_mergeable_opencode_config(target: Path) -> None:
@@ -737,6 +744,35 @@ def _require_mergeable_opencode_config(target: Path) -> None:
     except ValueError as exc:
         output.error(str(exc), hint=OPENCODE_REPAIR_HINT)
         raise typer.Exit(code=1)
+
+
+def _require_mergeable_agy_mcp_config(target: Path) -> None:
+    """Refuse, before anything is written, an agy MCP file the merge cannot take."""
+    try:
+        read_agy_mcp_config(target)
+    except ValueError as exc:
+        output.error(str(exc), hint=AGY_MCP_REPAIR_HINT)
+        raise typer.Exit(code=1)
+
+
+def _write_agy_mcp_config(target: Path) -> bool:
+    """Merge the `codegraph` server into `.agents/mcp_config.json`; True when written.
+
+    Ortus owns that one entry and nothing else in the file: the operator's
+    own servers survive a re-init, and a hand-written `codegraph` entry that
+    differs is rewritten and reported on its own line.
+    """
+    try:
+        outcome = merge_agy_mcp_config(target)
+    except ValueError as exc:
+        output.error(str(exc), hint=AGY_MCP_REPAIR_HINT)
+        raise typer.Exit(code=1)
+    label = f"{AGY_MCP_CONFIG_FILE} mcpServers {AGY_MCP_SERVER}"
+    if outcome is None or outcome is BlockOutcome.UNCHANGED:
+        output.success(f"{label} already current")
+        return False
+    output.success(f"{outcome.value} {label}")
+    return True
 
 
 def _report_opencode_key(label: str, outcome: BlockOutcome) -> None:
@@ -878,6 +914,7 @@ def _stealth_layout(
     backends: tuple[str, ...],
     extra_excludes: tuple[str, ...],
     write_opencode: bool,
+    write_agy_mcp: bool = False,
 ) -> tuple[list[str], dict[str, str], set[str], bool]:
     """Fit the stealth block and Ortus's writes around what upstream tracks.
 
@@ -934,6 +971,8 @@ def _stealth_layout(
     }
     if write_opencode:
         outputs.setdefault(OPENCODE_CONFIG_FILE, run_backend)
+    if write_agy_mcp:
+        outputs.setdefault(AGY_MCP_CONFIG_FILE, run_backend)
     for path, owner in outputs.items():
         if not blocked(path):
             continue
@@ -1271,6 +1310,11 @@ def init(
     _require_codegraph_cli(resolved_codegraph)
     if local is not None:
         _require_mergeable_opencode_config(target)
+    write_agy_mcp = (
+        run_backend == "agy" and resolved_codegraph != CodeGraphMode.OFF.value
+    )
+    if write_agy_mcp:
+        _require_mergeable_agy_mcp_config(target)
     if stealth:
         _stealth_preflight(target, tracker_remote)
         output.progress("init", "stealth: checking what upstream tracks")
@@ -1280,6 +1324,7 @@ def init(
             PROVISIONABLE_BACKENDS if provision_all else (run_backend,),
             extra_excludes,
             write_opencode=local is not None,
+            write_agy_mcp=write_agy_mcp,
         )
 
     output.progress("init", f"target: {target}")
@@ -1434,6 +1479,11 @@ def init(
             register_codegraph=resolved_codegraph != CodeGraphMode.OFF.value,
         ):
             written.append(target / OPENCODE_CONFIG_FILE)
+    if write_agy_mcp and not (stealth and AGY_MCP_CONFIG_FILE in render_skip):
+        # agy runs the stdio servers of its workspace MCP file itself, so this
+        # entry is the CodeGraph registration the probe and check look for.
+        if _write_agy_mcp_config(target):
+            written.append(target / AGY_MCP_CONFIG_FILE)
 
     if stealth:
         output.progress("init", "applying managed agent-file blocks (stealth)")
