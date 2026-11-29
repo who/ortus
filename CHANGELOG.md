@@ -6,6 +6,59 @@ All notable changes to Ortus are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-11-29
+
+### Added
+
+- **Agy (Antigravity) is a grind backend.** You can point Ortus at Antigravity's
+  `agy` CLI the same way you point it at Claude. `ortus init` can provision it,
+  and the default model profile is Gemini 4 Neon at high effort. Ortus launches
+  agy workers, reads their stream-json logs in `ortus tail` and the dashboard,
+  records token usage, and reaps a worker that has finished. If the pinned
+  model is not in agy's list, the run is refused as a bad argument instead of
+  hanging on a sign-in prompt.
+- **Dream can read agy grind logs.** `ortus dream` prepares agy stream-json
+  windows the same way it prepares Claude ones, so Neon (or any agy) runs can
+  be dreamed. Read-only Dream launches on agy use a proven deny set that
+  blocks file writes, git commits, and bd creates. Token usage is recorded;
+  there is no dollar cost line for Neon.
+- **Agy can use CodeGraph.** Init registers the CodeGraph MCP server in
+  `.agents/mcp_config.json`, and `ortus check` reports that registration with
+  a repo-relative path so the row stays readable on macOS.
+- **CodeGraph is synced at the start of each grind window.** Before a worker
+  launches, Ortus runs a bounded `codegraph sync` so the index matches the
+  tree the worker will see. If CodeGraph is required and the sync fails, the
+  window does not start.
+- **`ortus check` proves CodeGraph is actually usable.** The CodeGraph row now
+  runs a health check: `codegraph status --strict`, a query, and a node
+  lookup, instead of only looking for a handshake.
+- **Worker prompts say not to use a pager, and to search with CodeGraph
+  first.** The managed agents block is now schema 6. Run `ortus init --force`
+  in an existing repo to refresh it.
+
+### Changed
+
+- **Human-labeled beads are not launched.** Grind checks labels before starting
+  a window, and a reap that was flagged this way is not filed as a timeout.
+- **Dream `--since` is based on when the grind run started,** so a log is not
+  dropped or kept for the wrong reason because of when a window inside it
+  ended.
+- **Agy workers can write the Antigravity CLI state they need,** and Ortus
+  passes `--log-file` next to the grind run log.
+- **`ortus init --force` refreshes hooks and project backend configs.** Beads
+  hooks are at integration v1.2.1 with safer timeouts, a `commit-msg` hook
+  runs `ortus guard commit-msg`, and Codex and Grok project config files are
+  provisioned when those backends are set up.
+
+### Fixed
+
+- **A window that already printed a done bar and is then reaped is treated as
+  success,** including when a late agy ERROR arrives after that bar.
+- **A launch that is refused, such as an invalid model, is escalated to human
+  after one window,** instead of being retried as a timeout.
+- **The `ortus check` registration row no longer truncates on macOS,** because
+  it prints a repo-relative path.
+
 ## [0.6.0] - 2026-11-13
 
 ### Added
@@ -295,6 +348,7 @@ All notable changes to Ortus are recorded here. The format follows
 - **A worker finishes what it starts.** Every check a worker began must complete
   before it exits, so a half-run verification cannot pass as done.
 
+[0.7.0]: https://github.com/who/ortus/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/who/ortus/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/who/ortus/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/who/ortus/compare/v0.3.0...v0.4.0
