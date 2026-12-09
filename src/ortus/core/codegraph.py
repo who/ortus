@@ -50,6 +50,21 @@ SCHEMA_VERSION = 1
 MAX_EVENTS = 50
 MAX_LABEL = 120
 MAX_SYMBOLS = 20
+#: agy's per-conversation step store; `AGY_BRAIN_ROOT` overrides it for tests.
+AGY_DEFAULT_BRAIN_ROOT = "~/.gemini/antigravity-cli/brain"
+AGY_BRAIN_ROOT: Path | None = None
+#: Bytes read from one saved agy tool result, enough to tell a hit from a miss.
+MAX_AGY_SAVED_OUTPUT = 64 * 1024
+
+
+class _UnknownResult:
+    """A tool call that succeeded but whose result Ortus could not see."""
+
+    def __repr__(self) -> str:
+        return "UNKNOWN_RESULT"
+
+
+UNKNOWN_RESULT: Any = _UnknownResult()
 
 #: Retired multi-phase wording. Grind's one-issue worker session-closes; a
 #: prompt that still carries this sentence is a contract defect, not a
@@ -222,8 +237,13 @@ class CodeGraphSummary:
 
     @property
     def handshake_observed(self) -> bool:
-        """A CodeGraph call succeeded and returned something: the handshake."""
-        return any(event.success and event.hit for event in self.events)
+        """A CodeGraph call succeeded and returned something: the handshake.
+
+        A successful call whose result could not be seen (`hit` is None, as
+        when agy saved the result outside its stream) is not a known miss, so
+        it satisfies the handshake; only known misses leave it unmet.
+        """
+        return any(event.success and event.hit is not False for event in self.events)
 
     def report(self) -> str:
         tools = sorted({event.tool for event in self.events})
@@ -700,8 +720,13 @@ def parse_transcript(
     phase: CodeGraphPhase,
     probe: CodeGraphProbe,
     start_offset: int = 0,
+    agy_brain_root: Path | None = None,
 ) -> CodeGraphSummary:
-    """Normalize Claude/Codex/Grok/opencode/agy JSONL CodeGraph calls without retaining payloads."""
+    """Normalize Claude/Codex/Grok/opencode/agy JSONL CodeGraph calls without retaining payloads.
+
+    `agy_brain_root` is where agy saves MCP results its stream omits; it
+    defaults to `agy_brain_root()` and is injected by tests.
+    """
     summary = CodeGraphSummary(phase.value, probe)
     if probe.mode is CodeGraphMode.OFF:
         summary.fallbacks.append("disabled by policy")
@@ -720,7 +745,9 @@ def parse_transcript(
                 obj = json.loads(raw)
             except (UnicodeDecodeError, json.JSONDecodeError):
                 continue
-            for tool_id, name, arguments, result, error in _tool_records(obj):
+            for tool_id, name, arguments, result, error in _tool_records(
+                obj, agy_brain_root
+            ):
                 if tool_id in pending and not name:
                     name, prior_query, prior_truncated = pending[tool_id]
                     if arguments is None:
@@ -737,13 +764,17 @@ def parse_transcript(
                 if tool_id in pending:
                     name, query, truncated = pending.pop(tool_id)
                 success = not bool(error)
+                if not success or result is UNKNOWN_RESULT:
+                    hit = None
+                else:
+                    hit = _hit(result)
                 summary.events.append(
                     CodeGraphEvent(
                         phase.value,
                         name[:MAX_LABEL],
                         query,
                         success,
-                        _hit(result) if success else None,
+                        hit,
                         fallback_reason="tool error" if error else None,
                         truncated=truncated,
                     )
@@ -917,12 +948,14 @@ def _symbol_location(result: object) -> tuple[str | None, str | None]:
     )
 
 
-def _tool_records(obj: object) -> Iterable[tuple[str, str, object, object, object]]:
+def _tool_records(
+    obj: object, agy_brain_root: Path | None = None
+) -> Iterable[tuple[str, str, object, object, object]]:
     """Yield id/name/arguments/result/error across the Claude, Codex, Grok, opencode, and agy schemas."""
     if not isinstance(obj, dict):
         return
     if obj.get("event") == "step_update":
-        yield from _agy_tool_records(obj.get("step_update"))
+        yield from _agy_tool_records(obj.get("step_update"), agy_brain_root)
         return
     kind = obj.get("type")
     if kind == "assistant":
@@ -990,14 +1023,49 @@ def _tool_records(obj: object) -> Iterable[tuple[str, str, object, object, objec
         )
 
 
+def agy_brain_root() -> Path:
+    """Where agy saves each step's full tool result, honoring a test override."""
+    if AGY_BRAIN_ROOT is not None:
+        return AGY_BRAIN_ROOT
+    return Path(os.path.expanduser(AGY_DEFAULT_BRAIN_ROOT))
+
+
+def _agy_saved_output(step: dict[str, Any], brain_root: Path | None) -> object:
+    """The result agy saved for one step, or `UNKNOWN_RESULT` when unreadable.
+
+    agy 1.5.x drops `tool_info.output` from `call_mcp_tool` DONE steps and
+    writes the result to
+    `<brain>/<conversation_id>/.system_generated/steps/<step_index>/output.txt`.
+    The read is bounded so a huge saved result cannot stall parsing.
+    """
+    conversation = step.get("conversation_id")
+    index = step.get("step_index")
+    if not conversation or index is None or index == "":
+        return UNKNOWN_RESULT
+    conversation, index = str(conversation), str(index)
+    for part in (conversation, index):
+        if part in (".", "..") or "/" in part or "\\" in part:
+            return UNKNOWN_RESULT
+    root = brain_root if brain_root is not None else agy_brain_root()
+    path = root / conversation / ".system_generated" / "steps" / index / "output.txt"
+    try:
+        with path.open("rb") as fh:
+            data = fh.read(MAX_AGY_SAVED_OUTPUT)
+    except OSError:
+        return UNKNOWN_RESULT
+    return data.decode("utf-8", errors="replace")
+
+
 def _agy_tool_records(
-    step: object,
+    step: object, brain_root: Path | None = None
 ) -> Iterable[tuple[str, str, object, object, object]]:
     """One agy `--output-format stream-json` tool step as a tool record.
 
     agy reports every MCP call as a `call_mcp_tool` step whose parameters
     name the server and tool (`ServerName`, `ToolName`, `Arguments`), first
-    `ACTIVE` and then `DONE` with the tool's `output`; an `ERROR` step is the
+    `ACTIVE` and then `DONE` with the tool's `output` (or, when the DONE step
+    omits it, the result agy saved in its brain directory, `UNKNOWN_RESULT`
+    if that is unreadable); an `ERROR` step is the
     failed call. The server and tool are joined as `<server>.<tool>`, so a
     built-in step whose parameters merely mention codegraph (a `read_file`
     of the tool's schema) is never counted as a call.
@@ -1010,7 +1078,8 @@ def _agy_tool_records(
     params = params if isinstance(params, dict) else {}
     name = str(step.get("tool_name") or info.get("name") or "")
     arguments: object = params
-    if name == "call_mcp_tool":
+    is_mcp = name == "call_mcp_tool"
+    if is_mcp:
         server = str(params.get("ServerName") or "")
         tool = str(params.get("ToolName") or "")
         name = f"{server}.{tool}" if server else tool
@@ -1018,7 +1087,12 @@ def _agy_tool_records(
     state = step.get("state")
     output = info.get("output")
     if state == "DONE":
-        result: object = "" if output is None else output
+        if output is not None:
+            result: object = output
+        elif is_mcp:
+            result = _agy_saved_output(step, brain_root)
+        else:
+            result = ""
     else:
         result = None
     error = (output or "error") if state == "ERROR" else None

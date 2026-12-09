@@ -15,6 +15,7 @@ from ortus.core.codegraph import (
     CodeGraphPhase,
     CodeGraphProbe,
     CodeGraphRpcError,
+    CodeGraphSummary,
     CodeGraphUnavailable,
     append_normalized,
     parse_transcript,
@@ -1012,6 +1013,143 @@ def test_agy_errored_codegraph_step_is_not_a_handshake(tmp_path: Path) -> None:
     assert "codegraph.codegraph_explore: tool error" in summary.fallbacks
     with pytest.raises(CodeGraphUnavailable):
         require_handshake(summary)
+
+
+
+# --- agy MCP results saved to the brain directory instead of the stream ------
+
+AGY_NO_OUTPUT = FIXTURES / "agy-stream-codegraph-no-output.jsonl"
+AGY_NO_OUTPUT_CONVERSATION = "00000000-0000-0000-0000-000000000000"
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_agy_brain(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """No test in this module may read the operator's real agy brain directory."""
+    root = tmp_path / "default-brain"
+    monkeypatch.setattr("ortus.core.codegraph.AGY_BRAIN_ROOT", root)
+    return root
+
+
+def _agy_brain(tmp_path: Path, saved: str | None) -> Path:
+    root = tmp_path / "brain"
+    step = root / AGY_NO_OUTPUT_CONVERSATION / ".system_generated" / "steps" / "23"
+    step.mkdir(parents=True)
+    if saved is not None:
+        (step / "output.txt").write_text(saved, encoding="utf-8")
+    return root
+
+
+def _parse_no_output(brain: Path) -> CodeGraphSummary:
+    return parse_transcript(
+        AGY_NO_OUTPUT,
+        phase=CodeGraphPhase.IMPLEMENTATION,
+        probe=_available(CodeGraphMode.REQUIRED),
+        agy_brain_root=brain,
+    )
+
+
+def test_agy_missing_output_brain_hit_passes_required_handshake(tmp_path: Path) -> None:
+    brain = _agy_brain(tmp_path, "Found 57 symbols across 3 files\n\n**SpotExposures**")
+    summary = _parse_no_output(brain)
+    assert [event.tool for event in summary.events] == ["codegraph.codegraph_explore"]
+    assert summary.events[0].query == "SpotExposures src/refresher/mod.rs src/uw/mod.rs"
+    assert summary.events[0].success and summary.events[0].hit is True
+    assert summary.handshake_observed
+    require_handshake(summary)
+
+
+def test_agy_missing_output_brain_empty_fails_required_handshake(tmp_path: Path) -> None:
+    brain = _agy_brain(tmp_path, "No relevant code found for that query.")
+    summary = _parse_no_output(brain)
+    assert [event.hit for event in summary.events] == [False]
+    assert summary.capability_observed and not summary.handshake_observed
+    with pytest.raises(CodeGraphUnavailable, match="was empty"):
+        require_handshake(summary)
+
+
+def test_agy_missing_output_brain_file_empty_is_a_miss(tmp_path: Path) -> None:
+    summary = _parse_no_output(_agy_brain(tmp_path, ""))
+    assert [event.hit for event in summary.events] == [False]
+    with pytest.raises(CodeGraphUnavailable, match="was empty"):
+        require_handshake(summary)
+
+
+def test_agy_missing_output_unknown_without_brain_file(tmp_path: Path) -> None:
+    summary = _parse_no_output(_agy_brain(tmp_path, None))
+    assert len(summary.events) == 1
+    assert summary.events[0].success and summary.events[0].hit is None
+    assert summary.handshake_observed
+    require_handshake(summary)
+    journal = tmp_path / "journal.jsonl"
+    append_normalized(journal, summary)
+    records = [json.loads(line) for line in journal.read_text().splitlines()]
+    assert any(record.get("hit", "absent") is None for record in records)
+
+
+def test_agy_missing_output_unknown_alongside_known_miss_passes(tmp_path: Path) -> None:
+    transcript = tmp_path / "mixed.jsonl"
+    transcript.write_text(
+        AGY_NO_OUTPUT.read_text()
+        + _agy_node_step("DONE", 'Symbol "make_widget" not found in the codebase')
+        + "\n"
+    )
+    summary = parse_transcript(
+        transcript,
+        phase=CodeGraphPhase.IMPLEMENTATION,
+        probe=_available(CodeGraphMode.REQUIRED),
+        agy_brain_root=_agy_brain(tmp_path, None),
+    )
+    assert [event.hit for event in summary.events] == [None, False]
+    require_handshake(summary)
+
+
+def test_agy_missing_output_unknown_without_step_ids(tmp_path: Path) -> None:
+    step = json.loads(AGY_NO_OUTPUT.read_text().splitlines()[-1])
+    del step["step_update"]["conversation_id"]
+    transcript = tmp_path / "no-ids.jsonl"
+    transcript.write_text(json.dumps(step) + "\n")
+    summary = parse_transcript(
+        transcript,
+        phase=CodeGraphPhase.IMPLEMENTATION,
+        probe=_available(CodeGraphMode.REQUIRED),
+        agy_brain_root=_agy_brain(tmp_path, "Found 57 symbols across 3 files"),
+    )
+    assert [event.hit for event in summary.events] == [None]
+
+
+def test_agy_inline_miss_ignores_brain_file(tmp_path: Path) -> None:
+    brain = tmp_path / "brain"
+    saved = brain / "c" / ".system_generated" / "steps" / "7"
+    saved.mkdir(parents=True)
+    (saved / "output.txt").write_text("Found 3 symbols across 1 file")
+    transcript = tmp_path / "inline-miss.jsonl"
+    transcript.write_text(
+        _agy_node_step("DONE", 'Symbol "make_widget" not found in the codebase') + "\n"
+    )
+    summary = parse_transcript(
+        transcript,
+        phase=CodeGraphPhase.IMPLEMENTATION,
+        probe=_available(CodeGraphMode.REQUIRED),
+        agy_brain_root=brain,
+    )
+    assert [event.hit for event in summary.events] == [False]
+
+
+def test_agy_brain_root_defaults_to_injected_override(
+    tmp_path: Path, _hermetic_agy_brain: Path
+) -> None:
+    from ortus.core import codegraph
+
+    assert codegraph.agy_brain_root() == _hermetic_agy_brain
+    step = _hermetic_agy_brain / AGY_NO_OUTPUT_CONVERSATION / ".system_generated"
+    (step / "steps" / "23").mkdir(parents=True)
+    (step / "steps" / "23" / "output.txt").write_text("Found 24 symbols across 2 files")
+    summary = parse_transcript(
+        AGY_NO_OUTPUT,
+        phase=CodeGraphPhase.IMPLEMENTATION,
+        probe=_available(CodeGraphMode.REQUIRED),
+    )
+    assert [event.hit for event in summary.events] == [True]
 
 
 # --- refresh(): one bounded `codegraph sync` before a worker launches -------
