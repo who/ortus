@@ -35,6 +35,7 @@ from ortus.core.config import (
 )
 from ortus.core.init_render import (
     BACKEND_TEMPLATES,
+    CLAUDE_SETTINGS_FILE,
     FRAMEWORK_CHOICES,
     FRAMEWORK_DEFAULTS,
     LINTER_CHOICES,
@@ -44,9 +45,11 @@ from ortus.core.init_render import (
     PROJECT_TYPES,
     RenderContext,
     merge_agy_mcp_config,
+    merge_claude_settings,
     merge_gitignore,
     merge_opencode_config,
     read_agy_mcp_config,
+    read_claude_settings,
     read_opencode_config,
     render_all,
 )
@@ -746,6 +749,38 @@ def _require_mergeable_opencode_config(target: Path) -> None:
         raise typer.Exit(code=1)
 
 
+CLAUDE_SETTINGS_REPAIR_HINT = (
+    f"repair {CLAUDE_SETTINGS_FILE} by hand (or delete it), then re-run ortus init"
+)
+
+
+def _require_mergeable_claude_settings(target: Path) -> None:
+    """Refuse, before anything is written, a Claude settings file the merge cannot take."""
+    try:
+        read_claude_settings(target)
+    except ValueError as exc:
+        output.error(str(exc), hint=CLAUDE_SETTINGS_REPAIR_HINT)
+        raise typer.Exit(code=1)
+
+
+def _write_claude_settings(target: Path, ctx: RenderContext) -> bool:
+    """Merge the bundled entries into `.claude/settings.json`; True when written.
+
+    The operator's own allow and deny rules and any keys Ortus does not
+    know survive a re-init; only missing Ortus entries are added and the
+    managed sandbox switches reset.
+    """
+    try:
+        outcome = merge_claude_settings(target, ctx)
+    except ValueError as exc:
+        output.error(str(exc), hint=CLAUDE_SETTINGS_REPAIR_HINT)
+        raise typer.Exit(code=1)
+    if outcome is BlockOutcome.UNCHANGED:
+        return False
+    output.success(f"{outcome.value} {CLAUDE_SETTINGS_FILE} (merged)")
+    return True
+
+
 def _require_mergeable_agy_mcp_config(target: Path) -> None:
     """Refuse, before anything is written, an agy MCP file the merge cannot take."""
     try:
@@ -1326,6 +1361,11 @@ def init(
             write_opencode=local is not None,
             write_agy_mcp=write_agy_mcp,
         )
+    write_claude_settings = (provision_all or run_backend == "claude") and not (
+        stealth and CLAUDE_SETTINGS_FILE in render_skip
+    )
+    if write_claude_settings:
+        _require_mergeable_claude_settings(target)
 
     output.progress("init", f"target: {target}")
     target.mkdir(parents=True, exist_ok=True)
@@ -1468,6 +1508,11 @@ def init(
     )
     for p in written:
         output.success(f"wrote {p.relative_to(target)}")
+    if write_claude_settings:
+        # `render_all` writes the file only when there is none; an existing
+        # one carries the operator's rules and is merged instead.
+        if _write_claude_settings(target, ctx):
+            written.append(target / CLAUDE_SETTINGS_FILE)
     if local is not None and not (stealth and OPENCODE_CONFIG_FILE in render_skip):
         # Pinned to opencode, or to `local`, its older name: either way the
         # served model is registered in opencode's file, and so is the

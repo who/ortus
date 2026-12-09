@@ -317,7 +317,39 @@ def test_init_force_rerenders_templates(tmp_path: Path) -> None:
     result = runner.invoke(app, ["init", str(target), "--force"])
     assert result.exit_code == 0, result.stdout + result.stderr
     data = json.loads(settings.read_text())
-    assert "sandbox" in data, "settings.json should be re-rendered"
+    assert "sandbox" in data, "settings.json should get the bundled entries"
+    assert data["corrupted"] is True, "host keys survive the merge"
+
+
+def test_init_force_keeps_custom_allow_in_claude_settings(tmp_path: Path) -> None:
+    """A repo-specific allow/deny rule survives `ortus init --force`."""
+    target = tmp_path / "fresh"
+    result = runner.invoke(app, ["init", str(target)])
+    assert result.exit_code == 0, result.stdout + result.stderr
+    settings = target / ".claude" / "settings.json"
+    data = json.loads(settings.read_text())
+    data["permissions"]["allow"].append("Edit(./template/.claude/settings.json)")
+    data["permissions"]["deny"].append("Bash(curl *)")
+    data["permissions"]["deny"].remove("Bash(git push -f:*)")
+    settings.write_text(json.dumps(data, indent=2))
+    result = runner.invoke(app, ["init", str(target), "--force"])
+    assert result.exit_code == 0, result.stdout + result.stderr
+    merged = json.loads(settings.read_text())
+    assert "Edit(./template/.claude/settings.json)" in merged["permissions"]["allow"]
+    assert "Bash(curl *)" in merged["permissions"]["deny"]
+    assert "Bash(git push -f:*)" in merged["permissions"]["deny"]
+
+
+def test_init_force_settings_invalid_json_refused(tmp_path: Path) -> None:
+    target = tmp_path / "fresh"
+    result = runner.invoke(app, ["init", str(target)])
+    assert result.exit_code == 0, result.stdout + result.stderr
+    settings = target / ".claude" / "settings.json"
+    settings.write_text("{broken", encoding="utf-8")
+    result = runner.invoke(app, ["init", str(target), "--force"])
+    assert result.exit_code == 1
+    assert "not valid JSON" in result.stdout + result.stderr
+    assert settings.read_text(encoding="utf-8") == "{broken"
 
 
 def test_init_force_preserves_host_gitignore_lines(tmp_path: Path) -> None:

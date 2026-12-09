@@ -59,6 +59,11 @@ BACKEND_TEMPLATES: dict[str, str] = {
 #: Backend config files init merges by key instead of rendering whole.
 MERGED_CONFIGS: frozenset[str] = frozenset({OPENCODE_CONFIG_FILE})
 
+#: Claude's project settings. It still ships a template, which a fresh init
+#: renders, but an existing file is host-owned: `render_all` leaves it alone
+#: and `merge_claude_settings` folds the bundled entries into it.
+CLAUDE_SETTINGS_FILE = ".claude/settings.json"
+
 
 # Per-project-type choices for the three stack flags.
 PACKAGE_MANAGER_CHOICES: dict[str, tuple[str, ...]] = {
@@ -235,12 +240,132 @@ def render_all(
         )
     )
     for name in names:
-        rendered = render_template(name, ctx)
         dest = target / name
+        if name == CLAUDE_SETTINGS_FILE and _has_content(dest):
+            # The operator's allow/deny rules live here; replacing the file
+            # would drop them. `merge_claude_settings` owns an existing file.
+            continue
+        rendered = render_template(name, ctx)
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(rendered, encoding="utf-8")
         written.append(dest)
     return written
+
+
+def _has_content(path: Path) -> bool:
+    """True when `path` is a file holding more than whitespace."""
+    return path.is_file() and bool(path.read_text(encoding="utf-8").strip())
+
+
+def read_claude_settings(target: Path) -> dict[str, Any] | None:
+    """The parsed `target/.claude/settings.json`, or None when absent or empty.
+
+    Raises `ValueError` naming the file when it is not a JSON object, when
+    `permissions` is not an object, or when `permissions.allow` or
+    `permissions.deny` is not a list of strings: the merge could only keep
+    those rules by guessing, so init refuses before writing anything.
+    """
+    path = target / CLAUDE_SETTINGS_FILE
+    if not path.is_file():
+        return None
+    text = path.read_text(encoding="utf-8")
+    if not text.strip():
+        return None
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{path} is not valid JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} is not a JSON object")
+    permissions = data.get("permissions")
+    if permissions is None:
+        return data
+    if not isinstance(permissions, dict):
+        raise ValueError(f'{path}: "permissions" is not a JSON object')
+    for rule in ("allow", "deny"):
+        value = permissions.get(rule)
+        if value is not None and not (
+            isinstance(value, list) and all(isinstance(v, str) for v in value)
+        ):
+            raise ValueError(f'{path}: "permissions.{rule}" is not a list of strings')
+    return data
+
+
+def _covers(host: Any, bundled: Any) -> bool:
+    """True when `host` already holds everything `bundled` asks for.
+
+    Objects cover key by key and lists element by element, so a host hook
+    entry that carries the bundled hook plus one of its own counts as
+    present and the bundled entry is not appended a second time.
+    """
+    if isinstance(host, dict) and isinstance(bundled, dict):
+        return all(k in host and _covers(host[k], v) for k, v in bundled.items())
+    if isinstance(host, list) and isinstance(bundled, list):
+        return all(any(_covers(h, b) for h in host) for b in bundled)
+    return bool(host == bundled)
+
+
+def _merge_settings(host: Any, bundled: Any, where: str) -> Any:
+    """Fold the bundled settings value into the host one without losing data.
+
+    Objects merge key by key, keeping host-only keys. Lists are unions in
+    host order with missing bundled entries appended. Scalars take the
+    bundled value: those are the sandbox and permission switches Ortus
+    manages. A host container where the bundled value has another shape
+    would have to be deleted to apply it, so that raises instead.
+    """
+    if isinstance(bundled, dict):
+        if not isinstance(host, dict):
+            raise ValueError(f'"{where}" is not a JSON object')
+        merged = dict(host)
+        for key, value in bundled.items():
+            path = f"{where}.{key}" if where else key
+            merged[key] = (
+                json.loads(json.dumps(value))
+                if key not in host
+                else _merge_settings(host[key], value, path)
+            )
+        return merged
+    if isinstance(bundled, list):
+        if not isinstance(host, list):
+            raise ValueError(f'"{where}" is not a JSON array')
+        merged_list = list(host)
+        for item in bundled:
+            if not any(_covers(h, item) for h in merged_list):
+                merged_list.append(item)
+        return merged_list
+    if isinstance(host, (dict, list)):
+        raise ValueError(f'"{where}" is a JSON container where Ortus sets a value')
+    return bundled
+
+
+def merge_claude_settings(target: Path, ctx: RenderContext) -> BlockOutcome:
+    """Fold the bundled Claude settings into `target/.claude/settings.json`.
+
+    Absent or empty file: written from the bundled template (CREATED).
+    Existing file: every host `permissions.allow` / `permissions.deny` rule
+    and every host-only key is kept, missing bundled rules, hooks, sandbox
+    commands, write paths and domains are added, and the managed sandbox and
+    `defaultMode` switches are set to the template values. Nothing is written
+    when the host file already satisfies all of that (UNCHANGED). A file that
+    is not a JSON object, or whose shape would force a host value to be
+    deleted, raises `ValueError` and is left as it was.
+    """
+    path = target / CLAUDE_SETTINGS_FILE
+    existing = read_claude_settings(target)
+    rendered = render_template(CLAUDE_SETTINGS_FILE, ctx)
+    if existing is None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(rendered, encoding="utf-8")
+        return BlockOutcome.CREATED
+    try:
+        merged = _merge_settings(existing, json.loads(rendered), "")
+    except ValueError as exc:
+        raise ValueError(f"{path}: {exc}") from exc
+    if merged == existing:
+        return BlockOutcome.UNCHANGED
+    path.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
+    return BlockOutcome.UPDATED
 
 
 def list_bundled(backend: str = "claude") -> list[str]:

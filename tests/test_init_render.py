@@ -30,9 +30,11 @@ from ortus.core.agent_files import (
 from ortus.core.init_render import (
     BACKEND_TEMPLATES,
     BUNDLED_TEMPLATES,
+    CLAUDE_SETTINGS_FILE,
     MERGED_CONFIGS,
     RenderContext,
     list_bundled,
+    merge_claude_settings,
     merge_gitignore,
     merge_opencode_config,
     read_opencode_config,
@@ -1192,3 +1194,175 @@ def test_merge_agy_mcp_config_refuses_a_malformed_file(tmp_path: Path, text: str
     with pytest.raises(ValueError, match="mcp_config.json"):
         merge_agy_mcp_config(tmp_path)
     assert path.read_text() == text
+
+
+# --- `.claude/settings.json` keyed merge (ortus-8n3p) -----------------------
+
+FORCE_PUSH_DENY = (
+    "Bash(git push --force:*)",
+    "Bash(git push -f:*)",
+    "Bash(git push --force-with-lease:*)",
+    "Bash(git push origin +*)",
+)
+
+
+def _settings(tmp_path: Path) -> Path:
+    return tmp_path / CLAUDE_SETTINGS_FILE
+
+
+def _bundled_settings(ctx: RenderContext) -> dict:
+    return json.loads(render_template(CLAUDE_SETTINGS_FILE, ctx))
+
+
+def _write_settings(tmp_path: Path, data: object) -> Path:
+    path = _settings(tmp_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def test_merge_claude_settings_preserves_custom_allow_and_deny(tmp_path: Path) -> None:
+    ctx = RenderContext(prefix="acme", project_type="python")
+    path = _write_settings(
+        tmp_path,
+        {
+            "permissions": {
+                "allow": ["Edit(./custom/thing.json)", "Bash(bd *)"],
+                "deny": ["Bash(curl *)"],
+            }
+        },
+    )
+    assert merge_claude_settings(tmp_path, ctx) is BlockOutcome.UPDATED
+    data = json.loads(path.read_text(encoding="utf-8"))
+    bundled = _bundled_settings(ctx)["permissions"]
+    allow, deny = data["permissions"]["allow"], data["permissions"]["deny"]
+    # host rules first, in host order, bundled ones appended once
+    assert allow[:2] == ["Edit(./custom/thing.json)", "Bash(bd *)"]
+    assert allow.count("Bash(bd *)") == 1
+    assert set(bundled["allow"]) <= set(allow)
+    assert deny[0] == "Bash(curl *)"
+    assert set(bundled["deny"]) <= set(deny)
+
+
+def test_merge_claude_settings_keeps_unknown_key_and_applies_excludedCommands(
+    tmp_path: Path,
+) -> None:
+    ctx = RenderContext(prefix="acme", project_type="python")
+    path = _write_settings(
+        tmp_path,
+        {
+            "model": "opus",
+            "permissions": {"deny": ["Bash(sudo *)"], "additionalDirectories": ["../x"]},
+            "sandbox": {
+                "enabled": False,
+                "excludedCommands": ["docker"],
+                "filesystem": {"allowWrite": ["~/cache"]},
+                "network": {"allowedDomains": ["example.com"], "custom": 1},
+            },
+            "hooks": {
+                "Stop": [{"hooks": [{"command": "say done", "type": "command"}]}],
+                "PreToolUse": [
+                    {
+                        "hooks": [
+                            {"command": "ortus guard worker-bash", "type": "command"},
+                            {"command": "mine", "type": "command"},
+                        ],
+                        "matcher": "Bash",
+                    }
+                ],
+            },
+        },
+    )
+    merge_claude_settings(tmp_path, ctx)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["model"] == "opus"
+    assert data["permissions"]["additionalDirectories"] == ["../x"]
+    assert data["sandbox"]["network"]["custom"] == 1
+    assert data["hooks"]["Stop"][0]["hooks"][0]["command"] == "say done"
+    sandbox = data["sandbox"]
+    assert sandbox["enabled"] is True  # managed switch reset to the template
+    assert sandbox["excludedCommands"][0] == "docker"
+    for command in ("bd", "bd *", "ortus", "ortus *"):
+        assert command in sandbox["excludedCommands"]
+    assert sandbox["filesystem"]["allowWrite"] == ["~/cache", "~/.gemini/antigravity-cli"]
+    assert sandbox["network"]["allowedDomains"][0] == "example.com"
+    assert "pypi.org" in sandbox["network"]["allowedDomains"]
+    for rule in FORCE_PUSH_DENY:
+        assert rule in data["permissions"]["deny"]
+    # a host hook entry that already carries the guard is not duplicated
+    assert len(data["hooks"]["PreToolUse"]) == 1
+    assert data["hooks"]["SessionStart"][0]["hooks"][0]["command"] == "bd prime"
+
+
+def test_merge_claude_settings_restores_removed_managed_entries(tmp_path: Path) -> None:
+    ctx = RenderContext(prefix="acme", project_type="python")
+    path = _write_settings(tmp_path, {"hooks": {"Stop": []}})
+    merge_claude_settings(tmp_path, ctx)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    bundled = _bundled_settings(ctx)
+    assert data["hooks"]["Stop"] == []
+    del data["hooks"]["Stop"]
+    assert data == bundled
+
+
+def test_merge_claude_settings_unchanged_leaves_file_bytes(tmp_path: Path) -> None:
+    ctx = RenderContext(prefix="acme", project_type="python")
+    path = _settings(tmp_path)
+    assert merge_claude_settings(tmp_path, ctx) is BlockOutcome.CREATED
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["permissions"]["allow"].append("Bash(make *)")
+    hand_formatted = json.dumps(data, indent=4)
+    path.write_text(hand_formatted, encoding="utf-8")
+    assert merge_claude_settings(tmp_path, ctx) is BlockOutcome.UNCHANGED
+    assert path.read_text(encoding="utf-8") == hand_formatted
+
+
+@pytest.mark.parametrize("content", [None, "", "  \n"])
+def test_merge_claude_settings_missing_or_empty_is_created(
+    tmp_path: Path, content: str | None
+) -> None:
+    ctx = RenderContext(prefix="acme", project_type="python")
+    path = _settings(tmp_path)
+    if content is not None:
+        path.parent.mkdir(parents=True)
+        path.write_text(content, encoding="utf-8")
+    assert merge_claude_settings(tmp_path, ctx) is BlockOutcome.CREATED
+    assert path.read_text(encoding="utf-8") == render_template(CLAUDE_SETTINGS_FILE, ctx)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "{not json",
+        "[1, 2]",
+        '{"permissions": ["Bash(x)"]}',
+        '{"permissions": {"allow": "Bash(x)"}}',
+        '{"permissions": {"deny": [1]}}',
+        '{"sandbox": {"excludedCommands": "bd"}}',
+    ],
+)
+def test_merge_claude_settings_invalid_is_refused_unchanged(
+    tmp_path: Path, content: str
+) -> None:
+    ctx = RenderContext(prefix="acme", project_type="python")
+    path = _settings(tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_text(content, encoding="utf-8")
+    with pytest.raises(ValueError, match="settings.json"):
+        merge_claude_settings(tmp_path, ctx)
+    assert path.read_text(encoding="utf-8") == content
+
+
+def test_render_all_does_not_overwrite_existing_claude_settings(tmp_path: Path) -> None:
+    ctx = RenderContext(prefix="acme", project_type="python")
+    custom = '{"permissions": {"allow": ["Edit(./mine)"]}}\n'
+    path = _settings(tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_text(custom, encoding="utf-8")
+    written = render_all(tmp_path, ctx)
+    assert path not in written
+    assert path.read_text(encoding="utf-8") == custom
+    # an empty file is no host content: rendered as on a fresh init
+    path.write_text("", encoding="utf-8")
+    assert path in render_all(tmp_path, ctx)
+    assert json.loads(path.read_text(encoding="utf-8")) == _bundled_settings(ctx)
