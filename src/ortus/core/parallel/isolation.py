@@ -38,6 +38,15 @@ _MAC = _SYSTEM + (
 # map the dyld shared cache, which macOS 13+ keeps outside /System/Library.
 _XCRUN_SELECTION = ("/private/var/db/xcode_select_link",)
 _XCRUN_DIRS = ("/private/var/select",)
+# xcode-select reads its developer_dir link under the path as named, and
+# seatbelt checks that spelling, so /var and /private/var both need rules.
+_XCODE_SELECT_LINKS = (
+    "/var/select",
+    "/var/select/developer_dir",
+    "/private/var/select",
+    "/private/var/select/developer_dir",
+)
+_XCODE_SELECT_METADATA = ("/var", "/private/var")
 _MAC_DYLD = (
     "/System/Volumes/Preboot/Cryptexes/OS",
     "/System/Cryptexes/OS",
@@ -46,6 +55,12 @@ _MAC_DYLD = (
 _PYTHON = "/usr/bin/python3"
 _SOCKET = "/run/ortus/model.sock"
 _Profile = tuple[list[str], dict[str, str]]
+
+
+def _seatbelt_escape(path: str) -> str:
+    """Escape a path for a Seatbelt literal without resolving its links."""
+    return path.replace("\\", "\\\\").replace('"', '\\"')
+
 
 # This trusted bootstrap runs before confinement. Only the checked sandbox
 # prefix can be exec'd, and only after the coordinator commits the receipt.
@@ -243,8 +258,13 @@ class WorkerSandbox:
         selection = {*_XCRUN_SELECTION, *map(os.path.realpath, _XCRUN_SELECTION)}
         for link in sorted(selection):
             # The link itself, not what it resolves to: _seatbelt_literal resolves.
-            escaped = link.replace("\\", "\\\\").replace('"', '\\"')
-            rules.append(f'(allow file-read* (literal "{escaped}"))')
+            rules.append(f'(allow file-read* (literal "{_seatbelt_escape(link)}"))')
+        for link in _XCODE_SELECT_LINKS:
+            rules.append(f'(allow file-read* (literal "{_seatbelt_escape(link)}"))')
+        for directory in _XCODE_SELECT_METADATA:
+            rules.append(
+                f'(allow file-read-metadata (literal "{_seatbelt_escape(directory)}"))'
+            )
         for directory in _XCRUN_DIRS:
             literal = _seatbelt_literal(Path(directory))
             rules.append(f'(allow file-read* (subpath "{literal}"))')

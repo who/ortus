@@ -180,6 +180,24 @@ def test_darwin_profile_allows_resolved_developer_dir(rig, monkeypatch):
     assert '(allow file-read* (subpath "/private/var/select"))' in profile
 
 
+def test_darwin_profile_reads_xcode_select_developer_dir_link(rig, monkeypatch):
+    _, profile = _darwin_profile(
+        rig,
+        monkeypatch,
+        links={
+            "/var/select/developer_dir": _VERSIONED,
+            "/private/var/select/developer_dir": _VERSIONED,
+            "/var": "/private/var",
+        },
+    )
+    for root in ("/var", "/private/var"):
+        for path in (f"{root}/select", f"{root}/select/developer_dir"):
+            assert profile.count(f'(allow file-read* (literal "{path}"))') == 1
+        rule = f'(allow file-read-metadata (literal "{root}"))'
+        assert profile.count(rule) == 1
+        assert f'(allow file-read* (literal "{root}"))' not in profile
+
+
 def test_darwin_profile_developer_dir_nested_or_missing(rig, monkeypatch):
     nested = _CLT + "/Library/Developer"
     _, profile = _darwin_profile(
@@ -227,6 +245,8 @@ def test_darwin_profile_denies_broad_and_new_writes(rig, monkeypatch):
         "/",
         "/Users",
         "/private",
+        "/var",
+        "/var/select",
         "/private/var",
         "/private/var/db",
         "/Applications",
