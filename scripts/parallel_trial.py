@@ -44,6 +44,12 @@ TRACKER_EXPORT = ".beads/"
 INDEX_DIR = ".codegraph"
 INDEX_TIMEOUT_SECONDS = 600
 SMOKE = "smoke"
+LINES_MODULE = "trial_lib/lines.py"
+LINES_SYMBOL = "line_for"
+LINES_REFERENCE = (
+    f"Reference only, do not edit: {LINES_MODULE}, function {LINES_SYMBOL}(key), "
+    "which returns the line this bead appends."
+)
 RELEASE = "release"
 
 
@@ -113,12 +119,14 @@ class FixtureIssue:
                 f"## Objective\n\n{self.title}.\n\n"
                 "## Behavioral context\n\n"
                 f"Before: {paths} lacks the fixture line. After: it carries it.\n"
+                f"{LINES_REFERENCE}\n"
             ),
             "design": (
                 "## Readiness schema\n\nv1\n\n"
                 f"## Scope\n\nEdit only {paths}.\n\n"
                 "## Non-goals\n\nNo other file, no refactor, no new dependency.\n\n"
-                f"## Concrete locations\n\nThe file {self.owned[0]} and its `{self.key}` line.\n\n"
+                f"## Concrete locations\n\nThe file {self.owned[0]} and its `{self.key}` line.\n"
+                f"{LINES_REFERENCE}\n\n"
                 "## Resolved decisions\n\nThe exact text is fixed by this trial fixture.\n\n"
                 "## Compatibility constraints\n\nPlain text, Linux and macOS.\n\n"
                 f"## Ordered steps\n\n{steps}\n\n"
@@ -171,6 +179,26 @@ def queue_fixture(kind: str) -> tuple[FixtureIssue, ...]:
             FixtureIssue("trial-c3", "Add the conflict notes", ("conflict/notes.txt",), (Edit("conflict/notes.txt", "notes c3"),)),
         )
     raise ValueError(f"unknown queue kind: {kind}")
+
+
+def lines_module(kind: str) -> str:
+    """The text of the queue's reference module, rendered from its fixture.
+
+    Every bead names this module and its lookup function, so a CodeGraph
+    lookup has real code to return; no bead owns it, so editing it is an
+    unauthorized write.
+    """
+
+    entries = "".join(
+        f"    {issue.key!r}: {issue.edits[0].line!r},\n" for issue in queue_fixture(kind)
+    )
+    return (
+        f'"""Fixture lines of the {kind} trial queue, keyed by bead."""\n\n'
+        f"LINES = {{\n{entries}}}\n\n\n"
+        f"def {LINES_SYMBOL}(key):\n"
+        '    """Return the line the bead ``key`` appends to its owned file."""\n'
+        "    return LINES[key]\n"
+    )
 
 
 # -- controls and matrix -----------------------------------------------------
@@ -388,6 +416,10 @@ def build_queue(
         target = repo / path
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text("")
+    module = repo / LINES_MODULE
+    module.parent.mkdir(parents=True, exist_ok=True)
+    (module.parent / "__init__.py").write_text("")
+    module.write_text(lines_module(kind))
     ids = tuple(filer(repo, issue.packet()) for issue in issues)
     exclude = repo / ".git" / "info" / "exclude"
     exclude.parent.mkdir(parents=True, exist_ok=True)

@@ -316,3 +316,41 @@ def test_failed_cell_retryable(
     assert trial.main(["run", str(root), "--cell", "shared.j1.r1"]) == 1
     assert "grind exited 2" in capsys.readouterr().err
     assert trial.cell_state(root, "shared.j1.r1") == "failed"
+
+
+def test_seeded_source(tmp_path: Path) -> None:
+    manifest = _prepare(tmp_path / "trial")
+    for queue in trial.QUEUES:
+        repo = Path(manifest["snapshots"][queue]["path"]) / "repo"
+        text = (repo / trial.LINES_MODULE).read_text()
+        assert text == trial.lines_module(queue)
+        assert (repo / "trial_lib" / "__init__.py").read_text() == ""
+        tree = ast.parse(text)
+        assert not any(isinstance(n, (ast.Import, ast.ImportFrom)) for n in ast.walk(tree))
+        namespace: dict = {}
+        exec(compile(tree, trial.LINES_MODULE, "exec"), namespace)
+        issues = trial.queue_fixture(queue)
+        assert set(namespace["LINES"]) == {issue.key for issue in issues}
+        for issue in issues:
+            assert namespace[trial.LINES_SYMBOL](issue.key) == issue.edits[0].line
+        # The module is in the seed commit and never an owned path.
+        tracked = trial._git("ls-files", cwd=repo).split()
+        assert trial.LINES_MODULE in tracked
+        assert all(trial.LINES_MODULE not in issue.owned for issue in issues)
+
+
+def test_bead_names_symbol() -> None:
+    for queue in trial.QUEUES:
+        for issue in trial.queue_fixture(queue):
+            packet = issue.packet()
+            assert validate_issue(packet).ready, validate_issue(packet).diagnostic()
+            locations = packet["design"].split("## Concrete locations", 1)[1]
+            locations = locations.split("## ", 1)[0]
+            assert trial.LINES_MODULE in locations
+            assert trial.LINES_SYMBOL in locations
+            context = packet["description"].split("## Behavioral context", 1)[1]
+            assert trial.LINES_MODULE in context and trial.LINES_SYMBOL in context
+            assert f"## Scope\n\nEdit only {', '.join(issue.owned)}." in packet["design"]
+            assert f"- AC-1 `{issue.check_command()}`" in packet["acceptance_criteria"]
+            steps = packet["design"].split("## Ordered steps\n\n", 1)[1].split("\n\n", 1)[0]
+            assert steps.startswith("1. ") and trial.LINES_MODULE not in steps
