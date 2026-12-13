@@ -215,6 +215,17 @@ class GitClient:
         proc = self._run("rev-parse", "--is-inside-work-tree")
         return proc.returncode == 0 and proc.stdout.strip() == "true"
 
+    def common_dir(self) -> Path | None:
+        """Return the canonical Git directory shared by all linked worktrees."""
+        proc = self._run("rev-parse", "--git-common-dir")
+        path = proc.stdout.removesuffix("\n")
+        if proc.returncode or not path or "\ufffd" in path or "\n" in path:
+            return None
+        try:
+            return self._against_repo(Path(path)).resolve(strict=True)
+        except (OSError, RuntimeError):
+            return None
+
     def hooks_dir(self) -> Path | None:
         """The directory git will look in for this repository's hooks.
 
