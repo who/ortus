@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -22,7 +23,7 @@ from ortus.core.codegraph import (
     phase_contract,
 )
 from ortus.core.config import VERIFICATION_FULL
-from ortus.core.parallel.state import Run
+from ortus.core.parallel.state import Run, _canonical
 from ortus.core.profiles import AgentProfile, Phase
 from ortus.core.prompts import PARALLEL_WORKER_PROMPT, bundled_prompt_text
 
@@ -49,6 +50,20 @@ class Assignment:
     revision: str
     base_oid: str
 
+    @classmethod
+    def from_run(cls, run: Run, attempt_id: str) -> Assignment:
+        claim = run.owner(attempt_id)
+        attempt = claim.current
+        return cls(
+            run.run_id,
+            attempt.epoch,
+            claim.issue_id,
+            claim.actor,
+            attempt_id,
+            claim.revision,
+            attempt.base_oid,
+        )
+
 
 @dataclass(frozen=True)
 class CheckRecord:
@@ -62,9 +77,17 @@ class WorkerResult:
     assignment: Assignment
     outcome: Literal["candidate", "failure", "plan_gap"]
     candidate_oid: str | None
+    checked_oid: str | None
     checks: tuple[CheckRecord, ...]
     changed_paths: tuple[tuple[str, str], ...]
     diagnostics: str
+
+    def evidence(self) -> bytes:
+        """Keep the whole parsed packet bound to the supervisor's exit receipt."""
+        return _canonical(asdict(self))
+
+    def digest(self) -> str:
+        return hashlib.sha256(self.evidence()).hexdigest()
 
 
 def _text(value: object) -> bool:
@@ -154,15 +177,7 @@ class WorkerSpec:
         checks, errors = parse_criterion_checks(issue.get("acceptance_criteria"))
         if errors or not checks:
             raise ContractError("missing or invalid criterion checks")
-        assignment = Assignment(
-            run.run_id,
-            attempt.epoch,
-            claim.issue_id,
-            claim.actor,
-            attempt.attempt_id,
-            claim.revision,
-            attempt.base_oid,
-        )
+        assignment = Assignment.from_run(run, attempt_id)
         return cls(
             assignment, Path(attempt.workspace), claim.spec_json, checks, graph, retry
         )
@@ -260,7 +275,7 @@ class WorkerSpec:
         candidate = data["outcome"] == "candidate"
         fields = {"assignment", "outcome", "checks", "changed_paths", "diagnostics"}
         if candidate:
-            fields.add("candidate_oid")
+            fields.update(("candidate_oid", "checked_oid"))
         if data.keys() != fields:
             raise ContractError("missing or unexpected result fields")
         identity = data["assignment"]
@@ -276,6 +291,8 @@ class WorkerSpec:
             or oid in (base, "0" * len(base))
         ):
             raise ContractError("expected a new full candidate OID")
+        if candidate and data["checked_oid"] != oid:
+            raise ContractError("checks did not cover the candidate commit")
         paths = data["changed_paths"]
         if not isinstance(paths, dict) or (candidate and not paths):
             raise ContractError("missing changed-path evidence")
@@ -294,6 +311,7 @@ class WorkerSpec:
             self.assignment,
             data["outcome"],
             oid,
+            data.get("checked_oid"),
             checks,
             tuple(paths.items()),
             diagnostics,

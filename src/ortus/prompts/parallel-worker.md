@@ -11,9 +11,10 @@ Confirm that HEAD equals assignment.base_oid. Work only in this private
 checkout. On retry, adapt the original diff to this base and address the
 diagnostics. Preserve the inputs.
 
-Implement the assigned issue. Run every verification check exactly as given
-and wait for it to finish. Commit the intended changes privately and leave
-a clean tree for a candidate. Preserve work if blocked.
+Implement the assigned issue. Commit the intended changes privately. Record
+the full HEAD object ID and run every verification check exactly as given
+on that clean commit. Wait for each check to finish. If the commit or tree
+changes, repeat all checks on the final clean commit. Preserve work if blocked.
 
 Write one UTF-8 JSON object at result_path outside the checkout, within
 max_result_bytes. Write a temporary file in the same directory, flush, fsync
@@ -25,7 +26,8 @@ fields.
   missing decision or contradictory spec. Report a failed prerequisite or
   unsuccessful implementation as failure.
 - For candidate only, include "candidate_oid" with the full lowercase Git
-  object ID of the new private commit.
+  object ID of the new private commit and "checked_oid" with the full HEAD
+  object ID recorded before running all checks. These must match.
 - Set "checks" to an array of the verification check objects you ran, each
   with its integer "exit_code" added. A candidate requires every check once
   with exit code zero.

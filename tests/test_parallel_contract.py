@@ -155,6 +155,7 @@ def _candidate(spec):
         "assignment": asdict(spec.assignment),
         "outcome": "candidate",
         "candidate_oid": "c" * 40,
+        "checked_oid": "c" * 40,
         "changed_paths": {"example.py": "Fix the import"},
         "checks": [
             {"criterion_id": c.criterion_id, "command": c.command, "exit_code": 0}
@@ -177,6 +178,7 @@ def test_terminal(launch, outcome):
     data["outcome"] = outcome
     if outcome != "candidate":
         del data["candidate_oid"]
+        del data["checked_oid"]
         data["diagnostics"] = "Missing dependency"
         data["changed_paths"] = {}
         if outcome == "failure":

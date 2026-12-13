@@ -279,6 +279,7 @@ class AttemptSupervisor:
                 "handed_off",
                 arrival=max(prior, default=0) + 1,
                 candidate_oid=result.candidate_oid,
+                checks=(result.digest(),),
             )
             return WorkerEvent(attempt_id, "candidate", result=result)
         if result:

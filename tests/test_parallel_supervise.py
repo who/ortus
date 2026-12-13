@@ -66,6 +66,7 @@ if issue in ("handshake", "wrong_tool"):
 if issue == "stale":
     assignment["epoch"] += 1
 result = dict(assignment=assignment, outcome="candidate", candidate_oid="b"*40,
+              checked_oid="b"*40,
               checks=[dict(row, exit_code=0) for row in spec["verification"]["checks"]],
               changed_paths={"src/demo.py": "implement preview"}, diagnostics="")
 tmp = runtime / "tmp.json"
