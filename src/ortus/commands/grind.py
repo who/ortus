@@ -44,7 +44,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Annotated, Any, Callable, Optional
 
 import typer
 
@@ -80,6 +80,8 @@ from ortus.core.config import (
     load_config,
     resolve_commit_issue_ref,
 )
+from ortus.core.parallel import preflight
+from ortus.core.parallel.state import StateError
 from ortus.core.profiles import ProfileError
 from ortus.core.readiness import (
     READINESS_MEMORY_KEY,
@@ -1859,6 +1861,10 @@ def grind(
             "`verification` in .ortusrc, whose default is full."
         ),
     ),
+    jobs: Annotated[
+        int,
+        typer.Option("--jobs", min=1, help="Worker count. Above one, run parallel preflight only."),
+    ] = 1,
 ) -> None:
     """Drive the bd queue via a subprocess-per-task /goal loop (ortus-3ico)."""
     target = resolve_repo(repo)
@@ -1866,23 +1872,9 @@ def grind(
         resolved_backend = resolve_backend(backend, repo=target)
         config = load_config(repo=target)
         stealth = is_stealth(target)
-        issue_ref = resolve_commit_issue_ref(config, stealth)
-        implementation_instruction = _implementation_instruction(issue_ref, stealth)
-        prompt_audit = audit_enabled(config)
-        prompt_variant_note = audit_note(config)
-        prefix_order_note = stable_prefix_note(config)
-        # Only the operator-served backends have a server to reach. The
-        # table's rules run here so a missing [local] fails with one message
-        # whether the backend came from the flag, the environment, or .ortusrc.
-        local_config = (
-            load_local_config(config)
-            if resolved_backend in LOCAL_TABLE_BACKENDS
-            else None
-        )
         integration_branch = integration_branch or config.get(
             "integration_branch", DEFAULT_INTEGRATION_BRANCH
         )
-        merge_gate, merge_gate_timeout = _resolve_merge_gate(config)
         verification_mode, verification_note = _resolve_verification(
             config, prototype
         )
@@ -1900,17 +1892,6 @@ def grind(
         output.error(str(exc))
         raise typer.Exit(code=1)
 
-    # The prototype bar is resolved once per run from the project facts
-    # `.ortusrc` records, and its section rides in every worker prompt. Full
-    # mode composes no section, so the condition is unchanged.
-    verification_text = ""
-    prototype_gates: tuple[tuple[str, ...], tuple[str, ...]] = ((), ())
-    if verification_mode == VERIFICATION_PROTOTYPE:
-        project_type = str(config.get("project_type") or "polyglot")
-        linter = str(config.get("linter") or LINTER_DEFAULTS.get(project_type, "none"))
-        prototype_gates = _resolve_prototype_gates(target, project_type, linter)
-        verification_text = _prototype_verification_section(*prototype_gates)
-
     configured_mode = config.get("codegraph", "auto")
     try:
         codegraph_mode = codegraph or CodeGraphMode(configured_mode)
@@ -1919,168 +1900,235 @@ def grind(
             f"invalid CodeGraph mode {configured_mode!r}; expected off, auto, or required"
         )
         raise typer.Exit(code=1)
-    codegraph_adapter = _make_codegraph()
-    if not dry_run:
-        output.progress("grind", f"CodeGraph probe (mode={codegraph_mode.value})")
-    try:
-        codegraph_probe = codegraph_adapter.probe(
-            target, codegraph_mode, backend=resolved_backend
-        )
-    except CodeGraphUnavailable as exc:
-        output.error(str(exc))
+
+    parallel = jobs > 1
+    if parallel and shutil.which("git") is None:
+        output.error("parallel grind requires git on PATH")
         raise typer.Exit(code=1)
-    if not dry_run:
-        if codegraph_mode is CodeGraphMode.OFF:
-            output.progress("grind", "CodeGraph disabled by policy")
-        elif codegraph_probe.available:
-            output.progress(
-                "grind", "CodeGraph child registration ready; awaiting handshake"
-            )
-        else:
-            output.progress("grind", f"CodeGraph fallback: {codegraph_probe.reason}")
+    try:
+        with grind_flock(target, operation="grind", parallel=parallel):
+            try:
+                preflight.check_recovery(target, parallel=parallel)
+                if parallel:
+                    preflight.check_options(
+                        backend=resolved_backend,
+                        condition=condition,
+                        iterations=iterations,
+                        tasks=tasks,
+                        orphan_policy=orphan_policy,
+                        docker=docker,
+                        stealth=stealth,
+                        verification=verification_mode,
+                    )
+                    if dry_run:
+                        output.info(
+                            f"parallel preflight for {jobs} jobs on {integration_branch}: "
+                            "check committed branch, clean checkout, origin, programs, "
+                            f"tracker guards, CodeGraph ({codegraph_mode.value}) and "
+                            "worker isolation. Parallel dispatch is disabled."
+                        )
+                        return
+                    output.progress("grind", f"checking parallel startup for {jobs} jobs")
+                    preflight.check_start(
+                        _make_git(target), _make_bd(target), integration_branch,
+                        _make_codegraph(), codegraph_mode,
+                    )
+                    raise preflight.StartupError(
+                        "parallel preflight passed; parallel dispatch is disabled in this release"
+                    )
+            except (OSError, StateError, preflight.StartupError, CodeGraphUnavailable) as exc:
+                output.error(str(exc))
+                raise typer.Exit(code=1) from exc
 
-    # Two per-iteration prompt shapes:
-    #   - default (no --condition): the harness selects + claims the next ready
-    #     issue itself and injects its exact id + details into the work-issue
-    #     template per iteration, so the worker is TOLD which issue to work and
-    #     never runs `bd ready` or transcribes a hash-like id (the
-    #     id-hallucination wedge this loop exists to prevent).
-    #   - legacy (--condition set): the worker self-selects, verbatim every
-    #     iteration, for one-off operator invocations / queue-zero conditions.
-    # build_condition() is preserved for the legacy queue-zero shape so that
-    # `-c "$(cat queue-zero.txt)"` continues to work; the outer loop never
-    # calls it.
-    _ = build_condition  # re-export retained for downstream tooling/tests
+            try:
+                issue_ref = resolve_commit_issue_ref(config, stealth)
+                implementation_instruction = _implementation_instruction(issue_ref, stealth)
+                prompt_audit = audit_enabled(config)
+                prompt_variant_note = audit_note(config)
+                prefix_order_note = stable_prefix_note(config)
+                # Only the operator-served backends have a server to reach. The
+                # table's rules run here so a missing [local] fails with one message
+                # whether the backend came from the flag, the environment, or .ortusrc.
+                local_config = (
+                    load_local_config(config)
+                    if resolved_backend in LOCAL_TABLE_BACKENDS
+                    else None
+                )
+                merge_gate, merge_gate_timeout = _resolve_merge_gate(config)
+            except (BackendError, ValueError) as exc:
+                output.error(str(exc))
+                raise typer.Exit(code=1) from exc
 
-    harness_select = condition is None
-    work_template = (
-        read_work_issue_condition(audited=prompt_audit, issue_ref=issue_ref)
-        if harness_select
-        else ""
-    )
+            # The prototype bar is resolved once per run from the project facts
+            # `.ortusrc` records, and its section rides in every worker prompt. Full
+            # mode composes no section, so the condition is unchanged.
+            verification_text = ""
+            prototype_gates: tuple[tuple[str, ...], tuple[str, ...]] = ((), ())
+            if verification_mode == VERIFICATION_PROTOTYPE:
+                project_type = str(config.get("project_type") or "polyglot")
+                linter = str(config.get("linter") or LINTER_DEFAULTS.get(project_type, "none"))
+                prototype_gates = _resolve_prototype_gates(target, project_type, linter)
+                verification_text = _prototype_verification_section(*prototype_gates)
 
-    if dry_run:
-        output.info(f"repo:           {target}")
-        output.info(f"tasks:          {tasks}")
-        output.info(f"iterations:     {iterations}")
-        output.info(f"orphan-policy:  {orphan_policy.value}")
-        output.info(f"integration:    {integration_branch}")
-        output.info(f"idle-sleep:     {idle_sleep}s")
-        output.info(
-            f"worker-timeout: {worker_timeout}s"
-            if worker_timeout > 0
-            else "worker-timeout: off"
-        )
-        output.info(f"fast:           {fast}")
-        output.info(f"docker:         {docker}")
-        output.info(f"backend:        {resolved_backend}")
-        if local_config is not None:
-            output.info(f"local:          {local_config.display}")
-        output.info(f"implement:      {implement_profile.display_name}")
-        output.info(f"verify:         {verify_profile.display_name}")
-        output.info(f"finalize:       {finalize_profile.display_name}")
-        output.info(f"codegraph:      {codegraph_mode.value}")
-        output.info(f"verification:   {verification_note}")
-        output.info(f"prompt text:    {prompt_variant_note}")
-        output.info(f"prefix order:   {prefix_order_note}")
-        output.info(
-            "merge-gate:     "
-            + (
-                f"on, timeout {int(merge_gate_timeout)}s"
-                if merge_gate
-                else "off"
-            )
-        )
-        output.info(
-            "select:         " + (
-                "worker (goal-prompt claim)" if harness_select else
-                "worker (legacy --condition)"
-            )
-        )
-        output.info("--- per-iteration prompt ---")
-        if harness_select:
-            dry_prompt = _compose_work_prompt(
-                work_template,
-                {"id": "<ISSUE_ID>", "title": "<ISSUE_DETAILS>",
-                 "status": "in_progress", "assignee": "preview"},
-                resolved_backend,
-                phase_instruction=implementation_instruction,
-                phase_contract_text=phase_contract(
-                    CodeGraphPhase.IMPLEMENTATION, codegraph_probe
-                ),
-                verification_text=verification_text,
-            )
-            conflict = _stale_completion_contract_diagnostic(
-                dry_prompt, repo=target, audited=prompt_audit
-            )
-            if conflict:
-                output.error(conflict)
+            codegraph_adapter = _make_codegraph()
+            if not dry_run:
+                output.progress("grind", f"CodeGraph probe (mode={codegraph_mode.value})")
+            try:
+                codegraph_probe = codegraph_adapter.probe(
+                    target, codegraph_mode, backend=resolved_backend
+                )
+            except CodeGraphUnavailable as exc:
+                output.error(str(exc))
                 raise typer.Exit(code=1)
-            output.info(
-                dry_prompt
-                + "\n(the worker orients, continues leftover in_progress or "
-                "runs bd ready, and claims; grind only decides whether to spawn.)"
+            if not dry_run:
+                if codegraph_mode is CodeGraphMode.OFF:
+                    output.progress("grind", "CodeGraph disabled by policy")
+                elif codegraph_probe.available:
+                    output.progress(
+                        "grind", "CodeGraph child registration ready; awaiting handshake"
+                    )
+                else:
+                    output.progress("grind", f"CodeGraph fallback: {codegraph_probe.reason}")
+
+            # Two per-iteration prompt shapes:
+            #   - default (no --condition): the harness selects + claims the next ready
+            #     issue itself and injects its exact id + details into the work-issue
+            #     template per iteration, so the worker is TOLD which issue to work and
+            #     never runs `bd ready` or transcribes a hash-like id (the
+            #     id-hallucination wedge this loop exists to prevent).
+            #   - legacy (--condition set): the worker self-selects, verbatim every
+            #     iteration, for one-off operator invocations / queue-zero conditions.
+            # build_condition() is preserved for the legacy queue-zero shape so that
+            # `-c "$(cat queue-zero.txt)"` continues to work; the outer loop never
+            # calls it.
+            _ = build_condition  # re-export retained for downstream tooling/tests
+
+            harness_select = condition is None
+            work_template = (
+                read_work_issue_condition(audited=prompt_audit, issue_ref=issue_ref)
+                if harness_select
+                else ""
             )
-        else:
-            output.info(_legacy_prompt(condition, resolved_backend))
-        return
 
-    if not _make_git(target).is_git_repo():
-        output.error("grind: working tree is not a git repository")
-        raise typer.Exit(code=1)
+            if dry_run:
+                output.info(f"repo:           {target}")
+                output.info(f"tasks:          {tasks}")
+                output.info(f"iterations:     {iterations}")
+                output.info(f"orphan-policy:  {orphan_policy.value}")
+                output.info(f"integration:    {integration_branch}")
+                output.info(f"idle-sleep:     {idle_sleep}s")
+                output.info(
+                    f"worker-timeout: {worker_timeout}s"
+                    if worker_timeout > 0
+                    else "worker-timeout: off"
+                )
+                output.info(f"fast:           {fast}")
+                output.info(f"docker:         {docker}")
+                output.info(f"backend:        {resolved_backend}")
+                if local_config is not None:
+                    output.info(f"local:          {local_config.display}")
+                output.info(f"implement:      {implement_profile.display_name}")
+                output.info(f"verify:         {verify_profile.display_name}")
+                output.info(f"finalize:       {finalize_profile.display_name}")
+                output.info(f"codegraph:      {codegraph_mode.value}")
+                output.info(f"verification:   {verification_note}")
+                output.info(f"prompt text:    {prompt_variant_note}")
+                output.info(f"prefix order:   {prefix_order_note}")
+                output.info(
+                    "merge-gate:     "
+                    + (
+                        f"on, timeout {int(merge_gate_timeout)}s"
+                        if merge_gate
+                        else "off"
+                    )
+                )
+                output.info(
+                    "select:         " + (
+                        "worker (goal-prompt claim)" if harness_select else
+                        "worker (legacy --condition)"
+                    )
+                )
+                output.info("--- per-iteration prompt ---")
+                if harness_select:
+                    dry_prompt = _compose_work_prompt(
+                        work_template,
+                        {"id": "<ISSUE_ID>", "title": "<ISSUE_DETAILS>",
+                         "status": "in_progress", "assignee": "preview"},
+                        resolved_backend,
+                        phase_instruction=implementation_instruction,
+                        phase_contract_text=phase_contract(
+                            CodeGraphPhase.IMPLEMENTATION, codegraph_probe
+                        ),
+                        verification_text=verification_text,
+                    )
+                    conflict = _stale_completion_contract_diagnostic(
+                        dry_prompt, repo=target, audited=prompt_audit
+                    )
+                    if conflict:
+                        output.error(conflict)
+                        raise typer.Exit(code=1)
+                    output.info(
+                        dry_prompt
+                        + "\n(the worker orients, continues leftover in_progress or "
+                        "runs bd ready, and claims; grind only decides whether to spawn.)"
+                    )
+                else:
+                    output.info(_legacy_prompt(condition, resolved_backend))
+                return
 
-    # Phase 0 — sandbox precondition (Tier 1 native vs Tier 2 docker).
-    try:
-        if docker:
-            sandbox.docker_precondition_check()
-        else:
-            sandbox.smoke_test()
-    except sandbox.SandboxUnavailable as exc:
-        output.error(str(exc).splitlines()[0])
-        raise typer.Exit(code=1)
+            if not _make_git(target).is_git_repo():
+                output.error("grind: working tree is not a git repository")
+                raise typer.Exit(code=1)
 
-    # Phase 0b — executable and served-model preflight, for the backends that
-    # drive an operator-served model (`opencode`, and `local`, its older
-    # name). First the opencode binary, resolved the way the runner will
-    # resolve it (PATH, then the installer's `~/.opencode/bin`): a standard
-    # install is off a non-login PATH, and finding that out at
-    # `subprocess.Popen` meant a raw traceback after every other preflight
-    # had passed. Then one cheap /models request. Both run before the flock
-    # and before any bd read, so a missing binary, a dead endpoint, or a
-    # mis-served model leaves the tracker untouched and no claim is burned
-    # on a worker that could only fail. The server is operator-managed: no
-    # retry loop, and no tool-calling probe here (the worker's own CodeGraph
-    # handshake proves that). The message names the backend that was
-    # launched, so an operator who wrote `local` is not sent to fix an
-    # `opencode` run. CodeGraph policy was enforced at the probe above,
-    # which for these backends includes the `opencode.json` registration
-    # the worker would otherwise discover by failing its handshake after a
-    # claim.
-    if local_config is not None:
-        try:
-            opencode_binary = resolve_opencode_binary()
-        except OpenCodeBinaryError as exc:
-            output.error(f"{resolved_backend} backend: {exc}", hint=exc.remediation)
-            raise typer.Exit(code=1)
-        output.progress("grind", f"opencode binary: {opencode_binary}")
-        try:
-            probe_models(local_config)
-        except LocalServerError as exc:
-            output.error(f"{resolved_backend} backend: {exc}", hint=exc.remediation)
-            raise typer.Exit(code=1)
-        output.progress("grind", f"local server reachable: {local_config.display}")
+            # Phase 0 — sandbox precondition (Tier 1 native vs Tier 2 docker).
+            try:
+                if docker:
+                    sandbox.docker_precondition_check()
+                else:
+                    sandbox.smoke_test()
+            except sandbox.SandboxUnavailable as exc:
+                output.error(str(exc).splitlines()[0])
+                raise typer.Exit(code=1)
 
-    # Phase 1 — hook precheck (must run BEFORE any claude spawn).
-    if resolved_backend == "claude":
-        try:
-            hooks.check_hooks_enabled(target)
-        except hooks.HookConflictError as exc:
-            output.error(str(exc).splitlines()[0])
-            raise typer.Exit(code=1)
+            # Phase 0b — executable and served-model preflight, for the backends that
+            # drive an operator-served model (`opencode`, and `local`, its older
+            # name). First the opencode binary, resolved the way the runner will
+            # resolve it (PATH, then the installer's `~/.opencode/bin`): a standard
+            # install is off a non-login PATH, and finding that out at
+            # `subprocess.Popen` meant a raw traceback after every other preflight
+            # had passed. Then one cheap /models request. Both run before any bd
+            # read, so a missing binary, a dead endpoint, or a
+            # mis-served model leaves the tracker untouched and no claim is burned
+            # on a worker that could only fail. The server is operator-managed: no
+            # retry loop, and no tool-calling probe here (the worker's own CodeGraph
+            # handshake proves that). The message names the backend that was
+            # launched, so an operator who wrote `local` is not sent to fix an
+            # `opencode` run. CodeGraph policy was enforced at the probe above,
+            # which for these backends includes the `opencode.json` registration
+            # the worker would otherwise discover by failing its handshake after a
+            # claim.
+            if local_config is not None:
+                try:
+                    opencode_binary = resolve_opencode_binary()
+                except OpenCodeBinaryError as exc:
+                    output.error(f"{resolved_backend} backend: {exc}", hint=exc.remediation)
+                    raise typer.Exit(code=1)
+                output.progress("grind", f"opencode binary: {opencode_binary}")
+                try:
+                    probe_models(local_config)
+                except LocalServerError as exc:
+                    output.error(f"{resolved_backend} backend: {exc}", hint=exc.remediation)
+                    raise typer.Exit(code=1)
+                output.progress("grind", f"local server reachable: {local_config.display}")
 
-    # Phase 2 — flock so two grinds can't race for the same repo.
-    try:
-        with grind_flock(target, operation="grind"):
+            # Phase 1 — hook precheck (must run BEFORE any claude spawn).
+            if resolved_backend == "claude":
+                try:
+                    hooks.check_hooks_enabled(target)
+                except hooks.HookConflictError as exc:
+                    output.error(str(exc).splitlines()[0])
+                    raise typer.Exit(code=1)
+
             log = _log_path(target)
             write_log = _log_writer(log)
             write_log(

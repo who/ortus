@@ -287,6 +287,21 @@ class GitClient:
         proc = self._run("remote")
         return proc.returncode == 0 and bool(proc.stdout.strip())
 
+    def publication_remote_ready(self) -> bool:
+        """Allow local-only publication or a configured origin for GitClient.push."""
+        remotes = self._run("remote")
+        if remotes.returncode:
+            return False
+        if not remotes.stdout.strip():
+            return True
+        if "origin" not in remotes.stdout.splitlines():
+            return False
+        for args in ((), ("--push",)):
+            url = self._run("remote", "get-url", *args, "origin")
+            if url.returncode or not url.stdout.strip():
+                return False
+        return True
+
     def is_clean(self) -> bool:
         """True when no non-runtime worktree changes exist."""
         return self.dirty_paths() == frozenset()
