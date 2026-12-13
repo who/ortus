@@ -69,6 +69,13 @@ def work_revision(issue: Mapping[str, Any]) -> str:
     return hashlib.sha256(_canonical(work)).hexdigest()
 
 
+def scope_snapshot(issue: Mapping[str, Any]) -> str:
+    """Keep scope independent of the revision it references, including absence."""
+    metadata = issue.get("metadata") or {}
+    key = "parallel_scope_v1"
+    return _canonical({key: metadata[key]} if key in metadata else {}).decode()
+
+
 @dataclass(frozen=True)
 class Action:
     name: str
@@ -102,6 +109,8 @@ class Claim:
     spec_digest: str
     retries: int
     attempts: tuple[Attempt, ...]
+    spec_json: str | None = None
+    scope_json: str | None = None
 
     @property
     def current(self) -> Attempt:
@@ -233,6 +242,17 @@ def _validate(run: Run, root: Path) -> None:
         actors.add(claim.actor)
         for digest in (claim.revision, claim.spec_digest):
             _require(bool(re.fullmatch("[0-9a-f]{64}", digest)), "invalid digest")
+        if claim.spec_json is not None:
+            spec = json.loads(claim.spec_json)
+            _require(
+                spec["id"] == claim.issue_id
+                and hashlib.sha256(_canonical(spec)).hexdigest() == claim.spec_digest
+                and work_revision(spec) == claim.revision
+                and scope_snapshot(spec) == claim.scope_json,
+                "inconsistent claim spec",
+            )
+        else:
+            _require(claim.scope_json is None, "scope without claim spec")
         _require(
             type(claim.retries) is int
             and claim.retries in (0, 1)
@@ -254,6 +274,10 @@ def _validate(run: Run, root: Path) -> None:
 
 def _encode(run: Run) -> bytes:
     data = asdict(run)
+    # Keep digest-only v1 reservations byte-compatible across upgrades.
+    for claim in data["claims"]:
+        if claim["spec_json"] is None:
+            del claim["spec_json"], claim["scope_json"]
     return _canonical(
         {"run": data, "sha256": hashlib.sha256(_canonical(data)).hexdigest()}
     )
@@ -399,10 +423,14 @@ class RunStore:
         issue: Mapping[str, Any],
         *,
         actor: str,
-        spec_digest: str,
+        spec_digest: str | None = None,
         base_oid: str,
     ) -> Run:
         """Persist ownership intent and a first attempt before claiming in bd."""
+        spec = None
+        if spec_digest is None:
+            spec = _canonical(issue)
+            spec_digest = hashlib.sha256(spec).hexdigest()
         claim = Claim(
             issue["id"],
             actor,
@@ -410,6 +438,8 @@ class RunStore:
             spec_digest,
             0,
             (self._attempt(base_oid, 1, "reserved"),),
+            spec_json=spec.decode() if spec is not None else None,
+            scope_json=scope_snapshot(issue) if spec is not None else None,
         )
         return self._write(replace(run, claims=(*run.claims, claim)), run)
 
