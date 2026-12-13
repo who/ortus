@@ -136,6 +136,114 @@ def test_allowlist(rig, monkeypatch):
         backup.rename(path)
 
 
+_XCODE = "/Applications/Xcode.app/Contents/Developer"
+_VERSIONED = "/Applications/Xcode_16.2.app/Contents/Developer"
+_CLT = "/Library/Developer/CommandLineTools"
+
+
+def _darwin_profile(rig, monkeypatch, developer=_XCODE, links=None, dirs=(), key="one"):
+    """Build the macOS profile on any host with a faked toolchain layout."""
+    ws = _allocate(rig, key)
+    links = {_XCODE: _VERSIONED, **(links or {})}
+    real_realpath, real_isdir = os.path.realpath, os.path.isdir
+    fake_dirs = {"/System/Library", _VERSIONED, *dirs}
+    monkeypatch.setattr(isolation, "_binary", lambda name: Path("/usr/bin") / name)
+    monkeypatch.setattr(isolation, "_developer_dir", lambda: developer)
+    monkeypatch.setattr(
+        isolation.os.path,
+        "realpath",
+        lambda path, **kw: links.get(os.fspath(path)) or real_realpath(path, **kw),
+    )
+    monkeypatch.setattr(
+        isolation.os.path,
+        "isdir",
+        lambda path: os.fspath(path) in fake_dirs or real_isdir(path),
+    )
+    monkeypatch.setattr(sys, "platform", "darwin")
+    args, _ = WorkerSandbox(ws)._profile()
+    return ws, args[-1]
+
+
+def test_darwin_profile_allows_resolved_developer_dir(rig, monkeypatch):
+    _, profile = _darwin_profile(
+        rig,
+        monkeypatch,
+        links={"/private/var/db/xcode_select_link": _VERSIONED},
+    )
+    allowed = f'(allow file-read* file-map-executable (subpath "{_VERSIONED}"))'
+    assert profile.count(allowed) == 1
+    assert f'(subpath "{_XCODE}")' not in profile
+    for path in ("/System/Volumes/Preboot/Cryptexes/OS", "/private/var/db/dyld"):
+        assert f'(allow file-read* file-map-executable (subpath "{path}"))' in profile
+    assert '(allow file-read* (literal "/private/var/db/xcode_select_link"))' in profile
+    assert f'(allow file-read* (literal "{_VERSIONED}"))' in profile
+    assert '(allow file-read* (subpath "/private/var/select"))' in profile
+
+
+def test_darwin_profile_developer_dir_nested_or_missing(rig, monkeypatch):
+    nested = _CLT + "/Library/Developer"
+    _, profile = _darwin_profile(
+        rig, monkeypatch, developer=nested, dirs=(_CLT, nested)
+    )
+    assert f'(subpath "{_CLT}")' in profile
+    assert f'(subpath "{nested}")' not in profile
+    _, profile = _darwin_profile(
+        rig, monkeypatch, developer="/nonexistent/developer", key="two"
+    )
+    assert "/nonexistent/developer" not in profile
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [None, FileNotFoundError("xcode-select"), subprocess.TimeoutExpired("x", 5)],
+)
+def test_darwin_profile_developer_dir_tolerates_xcode_select(monkeypatch, failure):
+    def run(*args, **kwargs):
+        if failure is not None:
+            raise failure
+        return subprocess.CompletedProcess(args, 0, stdout=f"{_VERSIONED}\n")
+
+    monkeypatch.setattr(isolation.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(isolation.subprocess, "run", run)
+    assert isolation._developer_dir() == (_VERSIONED if failure is None else None)
+    monkeypatch.setattr(isolation.shutil, "which", lambda name: None)
+    assert isolation._developer_dir() is None
+
+
+def test_darwin_profile_denies_broad_and_new_writes(rig, monkeypatch):
+    ws, profile = _darwin_profile(rig, monkeypatch)
+    lines = profile.splitlines()
+    assert lines[:2] == ["(version 1)", "(deny default)"]
+    assert "(allow default)" not in profile
+    broad = {
+        "/",
+        "/Users",
+        "/private",
+        "/private/var",
+        "/private/var/db",
+        "/Applications",
+        "/System",
+        "/System/Volumes",
+        "/Library",
+    }
+    for path in broad:
+        assert f'(subpath "{path}")' not in profile
+    writes = [
+        line for line in lines if line.startswith("(allow ") and "file-write" in line
+    ]
+    assert writes == [
+        '(allow file-write-data (literal "/dev/null"))',
+        *(
+            f'(allow file-read* file-write* file-map-executable (subpath "{path}"))'
+            for path in (ws.checkout, ws.runtime)
+        ),
+    ]
+    for path in (ws.checkout, ws.runtime):
+        assert f'(deny file-write-unlink (literal "{path}"))' in profile
+    assert f'(deny file-write* (subpath "{ws.checkout}/.beads"))' in profile
+    assert "network-outbound" not in profile
+
+
 def test_canaries(rig, monkeypatch):
     tracker = Mock(binary="bd")
     before = rig.store.runs()
@@ -345,6 +453,14 @@ def test_canary_reason_names_stage_returncode_and_stderr(rig, monkeypatch, stage
     assert len(message) < 2200
 
 
+def test_canary_reason_names_signal():
+    message = isolation._canary_failure("offline", -6, b"")
+    assert "returncode=-6, signal=SIGABRT" in message
+    assert message.endswith("<no stderr>")
+    assert "signal=" not in isolation._canary_failure("offline", 1, b"")
+    assert "signal=" not in isolation._canary_failure("offline", -999, b"")
+
+
 def test_canary_reason_reported_by_probe(rig, monkeypatch):
     def unavailable(name):
         raise IsolationError(f"worker isolation requires {name}")
@@ -371,6 +487,19 @@ def test_workflow_requires_worker_isolation():
     assert "apt-get install -y bubblewrap" in prereq
     assert "/proc/sys/kernel/apparmor_restrict_unprivileged_userns" in prereq
     assert "sysctl -w kernel.apparmor_restrict_unprivileged_userns=0" in prereq
+
+
+def test_workflow_prints_worker_isolation_denials_on_macos():
+    text = (Path(__file__).parents[1] / ".github/workflows/test.yml").read_text()
+    gate = _workflow_step(text, "Run comprehensive hermetic pytest gate")
+    assert f'{REQUIRE_ISOLATION}: "1"' in gate
+    step = _workflow_step(text, "Print macOS sandbox denials")
+    assert "if: failure() && runner.os == 'macOS'" in step
+    assert "log show --last 20m --style compact" in step
+    assert 'sender == "Sandbox"' in step
+    assert text.index("Print macOS sandbox denials") > text.index(
+        "Run comprehensive hermetic pytest gate"
+    )
 
 
 @pytest.mark.parametrize("reason", [None, "worker isolation canary failed"])

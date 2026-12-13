@@ -7,6 +7,7 @@ import json
 import os
 import secrets
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -31,6 +32,16 @@ _MAC = _SYSTEM + (
     "/System/Library",
     "/Library/Developer/CommandLineTools",
     "/Applications/Xcode.app/Contents/Developer",
+)
+# The /usr/bin python3 and git binaries are xcrun shims: before running the
+# real tool they read the selected developer directory through this link and
+# map the dyld shared cache, which macOS 13+ keeps outside /System/Library.
+_XCRUN_SELECTION = ("/private/var/db/xcode_select_link",)
+_XCRUN_DIRS = ("/private/var/select",)
+_MAC_DYLD = (
+    "/System/Volumes/Preboot/Cryptexes/OS",
+    "/System/Cryptexes/OS",
+    "/private/var/db/dyld",
 )
 _PYTHON = "/usr/bin/python3"
 _SOCKET = "/run/ortus/model.sock"
@@ -70,6 +81,43 @@ class IsolationError(RuntimeError):
     """No worker may start with this configuration."""
 
 
+def _developer_dir() -> str | None:
+    """The active developer directory, or None when it cannot be named."""
+    tool = shutil.which("xcode-select")
+    if not tool:
+        return None
+    try:
+        found = subprocess.run(
+            [tool, "-p"], capture_output=True, text=True, timeout=5, check=True
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return found or None
+
+
+def _mac_toolchain() -> list[str]:
+    """Resolved, existing macOS toolchain roots, none nested in another.
+
+    Seatbelt matches resolved paths, so a symlinked Xcode.app or a versioned
+    developer directory would never match the unresolved name.
+    """
+    candidates = [*_MAC, _developer_dir()]
+    resolved: list[str] = []
+    for entry in candidates:
+        if not entry:
+            continue
+        real = os.path.realpath(entry)
+        if os.path.isdir(real) and real not in resolved:
+            resolved.append(real)
+    return [
+        path
+        for path in resolved
+        if not any(
+            other != path and Path(path).is_relative_to(other) for other in resolved
+        )
+    ]
+
+
 def _binary(name: str) -> Path:
     found = shutil.which(name)
     if not found or not Path(found).is_file():
@@ -101,7 +149,8 @@ class WorkerSandbox:
                     raise IsolationError("unsafe work spec")
             elif not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
                 raise IsolationError("unsafe worker directory")
-        for directory in _LINUX if sys.platform == "linux" else _MAC:
+        toolchain = _LINUX if sys.platform == "linux" else _mac_toolchain()
+        for directory in toolchain:
             if ws.root.is_relative_to(Path(directory).resolve()):
                 raise IsolationError("worker storage overlaps toolchain")
         beads = ws.checkout / ".beads"
@@ -181,10 +230,19 @@ class WorkerSandbox:
             '(allow file-write-data (literal "/dev/null"))',
             f'(allow file-read* (literal "{_seatbelt_literal(self.spec)}"))',
         ]
-        for directory in _MAC:
+        for directory in (*_mac_toolchain(), *_MAC_DYLD):
+            literal = _seatbelt_literal(Path(directory))
             rules.append(
-                f'(allow file-read* file-map-executable (subpath "{directory}"))'
+                f'(allow file-read* file-map-executable (subpath "{literal}"))'
             )
+        selection = {*_XCRUN_SELECTION, *map(os.path.realpath, _XCRUN_SELECTION)}
+        for link in sorted(selection):
+            # The link itself, not what it resolves to: _seatbelt_literal resolves.
+            escaped = link.replace("\\", "\\\\").replace('"', '\\"')
+            rules.append(f'(allow file-read* (literal "{escaped}"))')
+        for directory in _XCRUN_DIRS:
+            literal = _seatbelt_literal(Path(directory))
+            rules.append(f'(allow file-read* (subpath "{literal}"))')
         for binary in tools.values():
             rules.append(
                 f'(allow file-read* file-map-executable (literal "{_seatbelt_literal(binary)}"))'
@@ -363,9 +421,15 @@ _STDERR_TAIL = 2000
 def _canary_failure(stage: str, returncode: int | None, stderr: bytes) -> str:
     """Name the failed stage, its exit status and a bounded stderr tail."""
     tail = stderr[-_STDERR_TAIL:].decode("utf-8", errors="replace").strip()
+    status = f"returncode={returncode}"
+    if returncode is not None and returncode < 0:
+        try:
+            status += f", signal={signal.Signals(-returncode).name}"
+        except ValueError:
+            pass
     return (
         f"worker isolation canary failed (stage={stage}, "
-        f"returncode={returncode}): {tail or '<no stderr>'}"
+        f"{status}): {tail or '<no stderr>'}"
     )
 
 

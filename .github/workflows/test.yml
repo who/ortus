@@ -139,6 +139,14 @@ jobs:
             --junitxml=junit.xml \
             ${{ matrix.coverage && '--cov=ortus --cov-report=xml --cov-report=term' || '' }}
 
+      - name: Print macOS sandbox denials
+        # A failed seatbelt canary exits without stderr; the unified log names
+        # the operation the worker profile denied.
+        if: failure() && runner.os == 'macOS'
+        run: |
+          log show --last 20m --style compact \
+            --predicate 'sender == "Sandbox"' | tail -n 300
+
       - name: Upload pytest timing evidence
         if: always()
         uses: actions/upload-artifact@v7
