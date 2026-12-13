@@ -33,9 +33,11 @@ _MAC = _SYSTEM + (
     "/Library/Developer/CommandLineTools",
     "/Applications/Xcode.app/Contents/Developer",
 )
-# The /usr/bin python3 and git binaries are xcrun shims: before running the
-# real tool they read the selected developer directory through this link and
-# map the dyld shared cache, which macOS 13+ keeps outside /System/Library.
+# /usr/bin/git, which the canary and workers run, is an xcrun shim: before
+# running the real tool it reads the selected developer directory through this
+# link and maps the dyld shared cache, which macOS 13+ keeps outside
+# /System/Library. The canary's interpreter is never the /usr/bin python3 shim
+# (see _canary_python), so nothing here exists for xcodebuild.
 _XCRUN_SELECTION = ("/private/var/db/xcode_select_link",)
 _XCRUN_DIRS = ("/private/var/select",)
 # xcode-select reads its developer_dir link under the path as named, and
@@ -53,6 +55,21 @@ _MAC_DYLD = (
     "/private/var/db/dyld",
 )
 _PYTHON = "/usr/bin/python3"
+# Install prefixes too broad to expose whole: an interpreter found directly
+# under one of these is refused rather than granting the tree.
+_BROAD_PREFIXES = (
+    "/",
+    "/usr",
+    "/usr/local",
+    "/opt",
+    "/opt/homebrew",
+    "/Users",
+    "/Applications",
+    "/Library",
+    "/System",
+    "/private",
+    "/var",
+)
 _SOCKET = "/run/ortus/model.sock"
 _Profile = tuple[list[str], dict[str, str]]
 
@@ -165,17 +182,50 @@ def _xcode_info_plists() -> list[str]:
     return [str(contents / "Info.plist") for contents in _xcode_contents()]
 
 
-def _xcode_frameworks(name: str) -> list[str]:
-    """Existing Contents/<name> beside the selected developer directory.
+def _shim(path: str) -> bool:
+    """Whether a resolved macOS interpreter is a /usr/bin xcrun shim."""
+    return Path(path).is_relative_to("/usr/bin")
 
-    xcodebuild links against SharedFrameworks and lists SystemFrameworks, both
-    siblings of Contents/Developer rather than inside it.
+
+def _canary_python() -> str:
+    """The resolved interpreter that runs the canary.
+
+    Linux keeps the system interpreter the bubblewrap toolchain binds. On
+    macOS /usr/bin/python3 is an xcrun shim that falls back to xcodebuild, so
+    the canary runs the real interpreter: this process's own, else its base
+    installation's, else the first python3 on PATH outside /usr/bin.
     """
-    return [
-        str(contents / name)
-        for contents in _xcode_contents()
-        if os.path.isdir(contents / name)
-    ]
+    if sys.platform == "linux":
+        return _PYTHON
+    candidates = [sys.executable, os.path.join(sys.base_prefix, "bin", "python3")]
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        if directory and not _shim(os.path.realpath(directory)):
+            candidates.append(os.path.join(directory, "python3"))
+    for candidate in candidates:
+        if not candidate:
+            continue
+        real = os.path.realpath(candidate)
+        if os.path.isfile(real) and os.access(real, os.X_OK) and not _shim(real):
+            return real
+    raise IsolationError("worker isolation requires a non-shim python3")
+
+
+def _python_prefix(python: str) -> str:
+    """The narrowest install prefix holding a resolved interpreter's stdlib.
+
+    That is the resolved base prefix when it contains the interpreter, else
+    the directory above the interpreter's bin. A prefix that would expose a
+    whole system or home tree is refused.
+    """
+    base = os.path.realpath(sys.base_prefix)
+    if Path(python).is_relative_to(base) and base != "/":
+        prefix = base
+    else:
+        prefix = str(Path(python).parent.parent)
+    home = os.path.realpath(Path.home())
+    if prefix in _BROAD_PREFIXES or Path(home).is_relative_to(prefix):
+        raise IsolationError("python install prefix is too broad to allow")
+    return prefix
 
 
 def _binary(name: str) -> Path:
@@ -315,14 +365,12 @@ class WorkerSandbox:
             rules.append(
                 f'(allow file-read-metadata (literal "{_seatbelt_escape(plist)}"))'
             )
-        for directory in _xcode_frameworks("SharedFrameworks"):
+        python = _canary_python()
+        # The canary's interpreter and its own install prefix, never a parent.
+        for kind, path in (("subpath", _python_prefix(python)), ("literal", python)):
             rules.append(
                 "(allow file-read* file-map-executable "
-                f'(subpath "{_seatbelt_escape(directory)}"))'
-            )
-        for directory in _xcode_frameworks("SystemFrameworks"):
-            rules.append(
-                f'(allow file-read* (subpath "{_seatbelt_escape(directory)}"))'
+                f'({kind} "{_seatbelt_escape(path)}"))'
             )
         for directory in _XCRUN_DIRS:
             literal = _seatbelt_literal(Path(directory))
@@ -446,7 +494,7 @@ class WorkerSandbox:
                     for kind in ("pid", "net", "ipc")
                 }
             proc = await self._spawn(
-                profile, [_PYTHON, "-IS", "-c", script, json.dumps(config)]
+                profile, [_canary_python(), "-IS", "-c", script, json.dumps(config)]
             )
             stage = "relay" if self.relay else "offline"
             try:

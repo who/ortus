@@ -11,6 +11,7 @@ import sys
 import tempfile
 from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call
 
 import pytest
@@ -139,11 +140,24 @@ def test_allowlist(rig, monkeypatch):
 _XCODE = "/Applications/Xcode.app/Contents/Developer"
 _VERSIONED = "/Applications/Xcode_16.2.app/Contents/Developer"
 _CLT = "/Library/Developer/CommandLineTools"
+_PREFIX = "/Users/dev/.local/share/uv/python/cpython-3.12.8-macos-aarch64"
+_INTERPRETER = _PREFIX + "/bin/python3.12"
 
 
-def _darwin_profile(rig, monkeypatch, developer=_XCODE, links=None, dirs=(), key="one"):
+def _darwin_profile(
+    rig,
+    monkeypatch,
+    developer=_XCODE,
+    links=None,
+    dirs=(),
+    key="one",
+    python=_INTERPRETER,
+    base=_PREFIX,
+):
     """Build the macOS profile on any host with a faked toolchain layout."""
     ws = _allocate(rig, key)
+    monkeypatch.setattr(isolation, "_canary_python", lambda: python)
+    monkeypatch.setattr(sys, "base_prefix", base)
     links = {_XCODE: _VERSIONED, **(links or {})}
     real_realpath, real_isdir = os.path.realpath, os.path.isdir
     fake_dirs = {"/System/Library", _VERSIONED, *dirs}
@@ -258,24 +272,159 @@ _FRAMEWORKS = tuple(
 )
 
 
-def test_darwin_profile_allows_xcode_shared_frameworks(rig, monkeypatch):
-    _, profile = _darwin_profile(rig, monkeypatch, dirs=_FRAMEWORKS)
-    for bundle in ("/Applications/Xcode.app", "/Applications/Xcode_16.2.app"):
-        shared = f"{bundle}/Contents/SharedFrameworks"
-        system = f"{bundle}/Contents/SystemFrameworks"
-        rule = f'(allow file-read* file-map-executable (subpath "{shared}"))'
-        assert profile.count(rule) == 1
-        assert profile.count(f'(allow file-read* (subpath "{system}"))') == 1
-        assert f'file-map-executable (subpath "{system}")' not in profile
-
-
 @pytest.mark.parametrize("developer", [_CLT, "/opt/Developer", None, _XCODE])
 def test_darwin_profile_shared_frameworks_absent(rig, monkeypatch, developer):
+    # Only xcodebuild needed these, and the canary no longer launches it, so
+    # they stay out even where the selected Xcode bundle ships them.
     _, profile = _darwin_profile(
-        rig, monkeypatch, developer=developer, dirs=(_CLT, "/opt/Developer")
+        rig,
+        monkeypatch,
+        developer=developer,
+        dirs=(_CLT, "/opt/Developer", *_FRAMEWORKS),
     )
     assert "SharedFrameworks" not in profile
     assert "SystemFrameworks" not in profile
+
+
+def test_darwin_profile_allows_interpreter_prefix(rig, monkeypatch):
+    _, profile = _darwin_profile(rig, monkeypatch)
+    rule = '(allow file-read* file-map-executable (subpath "{}"))'
+    assert profile.count(rule.format(_PREFIX)) == 1
+    literal = f'(allow file-read* file-map-executable (literal "{_INTERPRETER}"))'
+    assert profile.count(literal) == 1
+    for broad in ("/Users", "/Users/dev", "/Users/dev/.local"):
+        assert f'(subpath "{broad}")' not in profile
+    assert "/usr/bin/python3" not in profile
+
+
+def test_darwin_profile_interpreter_outside_base_prefix(rig, monkeypatch):
+    # A base prefix that does not hold the interpreter is not trusted; the
+    # directory above the interpreter's bin is.
+    python = "/opt/homebrew/Cellar/python@3.12/3.12.8/bin/python3.12"
+    _, profile = _darwin_profile(rig, monkeypatch, python=python, base="/elsewhere")
+    assert '(subpath "/opt/homebrew/Cellar/python@3.12/3.12.8")' in profile
+    assert '(subpath "/elsewhere")' not in profile
+
+
+@pytest.mark.parametrize(
+    "python", ["/usr/local/bin/python3", "/opt/bin/python3", "/bin/python3"]
+)
+def test_darwin_profile_denies_broad_interpreter_prefix(rig, monkeypatch, python):
+    with pytest.raises(IsolationError, match="too broad"):
+        _darwin_profile(rig, monkeypatch, python=python, base="/elsewhere")
+    home = str(Path.home().resolve())
+    with pytest.raises(IsolationError, match="too broad"):
+        _darwin_profile(
+            rig, monkeypatch, python=home + "/bin/python3", base="/x", key="two"
+        )
+
+
+def _interpreters(monkeypatch, platform, executable, base, path, files, links=None):
+    """Fake the interpreter layout _canary_python searches."""
+    links = links or {}
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(sys, "executable", executable)
+    monkeypatch.setattr(sys, "base_prefix", base)
+    monkeypatch.setenv("PATH", os.pathsep.join(path))
+    monkeypatch.setattr(
+        isolation.os.path,
+        "realpath",
+        lambda p, **kw: links.get(os.fspath(p), os.fspath(p)),
+    )
+    monkeypatch.setattr(isolation.os.path, "isfile", lambda p: os.fspath(p) in files)
+    monkeypatch.setattr(isolation.os, "access", lambda p, mode: os.fspath(p) in files)
+
+
+def test_canary_python_resolves_real_interpreter_on_darwin(monkeypatch):
+    venv = "/Users/runner/work/ortus/.venv/bin/python"
+    _interpreters(
+        monkeypatch,
+        "darwin",
+        venv,
+        _PREFIX,
+        ["/Users/runner/work/ortus/.venv/bin", "/usr/bin"],
+        {_INTERPRETER, "/usr/bin/python3"},
+        links={venv: _INTERPRETER},
+    )
+    assert isolation._canary_python() == _INTERPRETER
+
+
+def test_canary_python_skips_usr_bin_shim_on_darwin(monkeypatch):
+    framework = "/Library/Frameworks/Python.framework/Versions/3.12"
+    _interpreters(
+        monkeypatch,
+        "darwin",
+        "/usr/bin/python3",
+        framework,
+        ["/usr/bin", "/bin"],
+        {"/usr/bin/python3", framework + "/bin/python3"},
+    )
+    assert isolation._canary_python() == framework + "/bin/python3"
+
+    # A PATH entry that resolves into /usr/bin is a shim too.
+    _interpreters(
+        monkeypatch,
+        "darwin",
+        "/usr/bin/python3",
+        "/usr",
+        ["/usr/local/shims", "/opt/homebrew/bin"],
+        {"/usr/bin/python3", "/opt/homebrew/bin/python3"},
+        links={"/usr/local/shims": "/usr/bin"},
+    )
+    assert isolation._canary_python() == "/opt/homebrew/bin/python3"
+
+
+def test_canary_python_refuses_only_shim_on_darwin(monkeypatch):
+    _interpreters(
+        monkeypatch,
+        "darwin",
+        "/usr/bin/python3",
+        "/usr",
+        ["/usr/bin"],
+        {"/usr/bin/python3"},
+    )
+    with pytest.raises(IsolationError, match="non-shim python3"):
+        isolation._canary_python()
+
+
+def test_canary_python_keeps_system_interpreter_on_linux(monkeypatch):
+    _interpreters(monkeypatch, "linux", _INTERPRETER, _PREFIX, [], {_INTERPRETER})
+    assert isolation._canary_python() == isolation._PYTHON
+
+
+def test_canary_python_runs_the_canary(rig, monkeypatch, tmp_path):
+    ws = _allocate(rig, "one")
+    argv = []
+    scratch = tempfile.TemporaryDirectory
+
+    def scoped(*args, dir=None, **kwargs):
+        # The canary's /tmp scratch directory, kept off the host's /tmp.
+        return scratch(*args, dir=tmp_path if dir == "/tmp" else dir, **kwargs)
+
+    monkeypatch.setattr(isolation.tempfile, "TemporaryDirectory", scoped)
+    # Only the argv matters here, so the listeners need not be real sockets.
+    listener = MagicMock()
+    listener.__enter__.return_value.getsockname.return_value = ("127.0.0.1", 1)
+    fake = SimpleNamespace(socket=lambda *a: listener, AF_UNIX=socket.AF_UNIX)
+    monkeypatch.setattr(isolation, "socket", fake)
+
+    async def fake_spawn(self, profile, command):
+        argv.extend(command)
+        proc = Mock(returncode=0)
+
+        async def communicate():
+            return b"", b""
+
+        proc.communicate = communicate
+        return proc
+
+    monkeypatch.setattr(WorkerSandbox, "_spawn", fake_spawn)
+    monkeypatch.setattr(isolation, "_canary_python", lambda: _INTERPRETER)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    with pytest.raises(IsolationError, match="canary"):
+        asyncio.run(WorkerSandbox(ws)._check(([], {})))
+    assert argv[:3] == [_INTERPRETER, "-IS", "-c"]
+    assert "/usr/bin/python3" not in argv
 
 
 def test_darwin_profile_denies_bundle_subpaths_with_frameworks(rig, monkeypatch):
