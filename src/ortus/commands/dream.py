@@ -63,7 +63,7 @@ from ortus.core.dream_transcripts import (
 from ortus.core.dream_report import RunFacts, deliver, next_steps
 from ortus.core.dream_validate import HeadRefs, ValidationResult, validate
 from ortus.core.git import GitClient
-from ortus.core.grind_logic import FlockBusy, grind_flock
+from ortus.core.grind_logic import FlockError, grind_flock
 from ortus.core.profiles import AgentProfile, Phase, ProfileError, resolve_dream_profile
 from ortus.core.prompts import PromptNotFound, resolve_named_prompt
 from ortus.core.repo import resolve_repo
@@ -654,7 +654,7 @@ def dream(
     key = reader_key(backend_name, reader, brief)
 
     try:
-        with grind_flock(target):
+        with grind_flock(target, operation="dream"):
             try:
                 ensure_cache_ignored(target)
             except DreamCacheNotIgnored as exc:
@@ -793,9 +793,6 @@ def dream(
             output.progress("dream", f"done ({filed}, report {delivery.report_path})")
             if delivery.exit_code != EXIT_OK:
                 raise typer.Exit(code=delivery.exit_code)
-    except FlockBusy as exc:
-        output.error(
-            f"{exc}; Dream waits for the grind to finish",
-            hint="run ortus dream after the grind exits, or ortus unlock a stale lock",
-        )
+    except FlockError as exc:
+        output.error(str(exc))
         raise typer.Exit(code=EXIT_REFUSED) from exc

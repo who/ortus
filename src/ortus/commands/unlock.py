@@ -5,10 +5,10 @@ stale on disk: if acquisition fails, some LIVE process holds the fd. That is
 either a grind you forgot about, or a detached worker subprocess that
 inherited the fd when its parent died. This verb tells those cases apart:
 
-  * nobody holds it      -> the file is inert; remove it and report
+  * nobody holds it      -> the file is inert; keep the inode for all callers
   * a process holds it   -> name the holder (pid + cmdline via /proc/locks)
                             and refuse, unless --force, which SIGTERMs (then
-                            SIGKILLs) the holder before removing the file
+                            SIGKILLs) the holder before retrying acquisition
 
 --revert-claims additionally flips every in_progress issue back to open so a
 killed grind's half-claimed work returns to the ready queue.
@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 import signal
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Optional
 
@@ -26,7 +27,7 @@ import typer
 
 from ortus.core import output
 from ortus.core.bd import BdClient
-from ortus.core.grind_logic import FlockBusy, grind_flock
+from ortus.core.grind_logic import FlockBusy, FlockError, grind_flock
 from ortus.core.grind_loop import EXCLUDED_LABELS
 from ortus.core.repo import resolve_repo
 
@@ -40,10 +41,10 @@ def _flock_holder_pids(lockfile: Path) -> list[int]:
     """Best-effort holder discovery via /proc/locks (Linux; empty elsewhere).
 
     flock rows look like `42: FLOCK ADVISORY WRITE 12345 08:20:9134679 0 EOF`
-    — field 4 is the pid, field 5 is maj:min:inode. We match on inode.
+    — match the device and inode, never a PID from the on-disk record.
     """
     try:
-        inode = lockfile.stat().st_ino
+        info = lockfile.stat()
     except OSError:
         return []
     try:
@@ -53,16 +54,16 @@ def _flock_holder_pids(lockfile: Path) -> list[int]:
     pids: list[int] = []
     for row in rows:
         parts = row.split()
-        if len(parts) < 6:
+        if len(parts) < 6 or parts[1:4] != ["FLOCK", "ADVISORY", "WRITE"]:
             continue
-        dev_inode = parts[5].split(":")
-        if len(dev_inode) == 3 and dev_inode[2] == str(inode):
-            try:
-                pid = int(parts[4])
-            except ValueError:
-                continue
-            if pid > 0:
-                pids.append(pid)
+        try:
+            major, minor, inode = parts[5].split(":")
+            device = os.makedev(int(major, 16), int(minor, 16))
+            pid = int(parts[4])
+        except ValueError:
+            continue
+        if device == info.st_dev and inode == str(info.st_ino) and pid > 0:
+            pids.append(pid)
     return sorted(set(pids))
 
 
@@ -121,7 +122,7 @@ def unlock(
         False,
         "--force",
         help="If a live process holds the flock, kill it (SIGTERM, then "
-        "SIGKILL) before removing the lock file.",
+        "SIGKILL) before retrying the lock.",
     ),
     revert_claims: bool = typer.Option(
         False,
@@ -132,72 +133,43 @@ def unlock(
 ) -> None:
     """Clear a stuck grind flock; optionally revert in-progress claims."""
     target = resolve_repo(repo)
-    lockfile = target / ".beads" / "ortus.flock"
-
-    if not lockfile.exists():
-        output.info(f"no flock file at {lockfile}; nothing to unlock")
-    else:
-        cleared = False
-        try:
-            with grind_flock(target):
-                # Acquired instantly: nobody holds it — the file is inert.
-                lockfile.unlink(missing_ok=True)
-                cleared = True
-        except FlockBusy:
-            holders = _flock_holder_pids(lockfile)
-            if not force:
-                lines = [_describe_pid(p) for p in holders] or [
-                    "holder pid not discoverable (no /proc/locks on this "
-                    "platform, or the holder is in another namespace)"
-                ]
-                output.error(
-                    "flock is actively held — a grind (or a worker that "
-                    "inherited its fd) is still alive:\n  " + "\n  ".join(lines),
-                    hint="stop that process (Ctrl-C / kill <pid>) or re-run "
-                    "with --force to kill it and remove the lock",
-                )
-                raise typer.Exit(code=1)
-            if holders:
+    try:
+        with ExitStack() as stack:
+            try:
+                path = stack.enter_context(grind_flock(target, operation="unlock"))
+            except FlockBusy as exc:
+                holders = _flock_holder_pids(exc.path)
+                if not force or not holders:
+                    detail = ", ".join(_describe_pid(p) for p in holders)
+                    output.error(
+                        f"{exc} — {detail or 'kernel holder PID unavailable'}",
+                        hint="stop the holder before retrying",
+                    )
+                    raise typer.Exit(code=1) from exc
                 output.warn(
-                    "killing flock holder(s): "
-                    + "; ".join(_describe_pid(p) for p in holders)
+                    f"{exc} — killing " + ", ".join(_describe_pid(p) for p in holders)
                 )
-                unkillable = _kill_holders(holders)
-                for pid in unkillable:
+                for pid in _kill_holders(holders):
                     output.warn(f"could not signal pid {pid} (permission?)")
-            else:
-                output.warn(
-                    "--force given but no holder pid discoverable; removing "
-                    "the lock file anyway (if a hidden holder exists, its "
-                    "lock dies with it — a fresh grind will use a new inode)"
-                )
-            try:
-                with grind_flock(target):
-                    lockfile.unlink(missing_ok=True)
-                    cleared = True
-            except FlockBusy:
-                # Holder survived our signals (or is unkillable from here).
-                # Removing the file still unblocks a fresh grind: the
-                # survivor's lock rides the old inode, the new grind locks a
-                # newly created file.
-                lockfile.unlink(missing_ok=True)
-                cleared = True
-                output.warn(
-                    "a holder is still alive; lock file removed anyway — "
-                    "verify the old process is really dead before starting "
-                    "a new grind, or two grinds may run at once"
-                )
-        if cleared:
-            output.success(f"flock cleared: {lockfile}")
+                # A survivor or a new owner still excludes us from the tracker.
+                path = stack.enter_context(grind_flock(target, operation="unlock"))
 
-    if revert_claims:
-        bd = _make_bd(target)
-        claimed = sorted(bd.in_progress_ids(exclude_labels=EXCLUDED_LABELS))
-        if not claimed:
-            output.info("no in_progress issues to revert")
-        for issue_id in claimed:
-            try:
-                bd.update_status(issue_id, "open")
-                output.success(f"reverted claim: {issue_id} → open")
-            except Exception as exc:  # bd hiccup: report, keep going
-                output.warn(f"could not revert {issue_id}: {exc}")
+            if revert_claims:
+                _revert_claims(target)
+        output.success(f"flock cleared: {path}")
+    except FlockError as exc:
+        output.error(str(exc))
+        raise typer.Exit(code=1) from exc
+
+
+def _revert_claims(target: Path) -> None:
+    bd = _make_bd(target)
+    claimed = sorted(bd.in_progress_ids(exclude_labels=EXCLUDED_LABELS))
+    if not claimed:
+        output.info("no in_progress issues to revert")
+    for issue_id in claimed:
+        try:
+            bd.update_status(issue_id, "open")
+            output.success(f"reverted claim: {issue_id} → open")
+        except Exception as exc:  # bd hiccup: report, keep going
+            output.warn(f"could not revert {issue_id}: {exc}")

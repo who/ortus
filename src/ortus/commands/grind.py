@@ -90,7 +90,7 @@ from ortus.core.stealth import ZERO_SHA, is_stealth, push_violations
 from ortus.core.worker_guard import GRIND_WORKER_ENV
 from ortus.core.worker_path import python_target, with_python_shim
 from ortus.core.grind_logic import (
-    FlockBusy,
+    FlockError,
     build_condition,
     grind_flock,
 )
@@ -2080,7 +2080,7 @@ def grind(
 
     # Phase 2 — flock so two grinds can't race for the same repo.
     try:
-        with grind_flock(target):
+        with grind_flock(target, operation="grind"):
             log = _log_path(target)
             write_log = _log_writer(log)
             write_log(
@@ -3215,8 +3215,8 @@ def grind(
                     "claim is an iteration of the running grind, not a "
                     "re-invocation",
                 )
-    except FlockBusy as exc:
-        output.error(str(exc), hint="another `ortus grind` is already running here")
+    except FlockError as exc:
+        output.error(str(exc))
         raise typer.Exit(code=1)
     except (BackendError, BdError, ProfileError) as exc:
         output.error(str(exc))

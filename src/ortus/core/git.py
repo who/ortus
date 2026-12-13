@@ -226,6 +226,25 @@ class GitClient:
         except (OSError, RuntimeError):
             return None
 
+    def main_checkout(self) -> Path | None:
+        """Find the work tree owning the common Git directory, if identifiable."""
+        common = self.common_dir()
+        if common is None:
+            return None
+        if common.name == ".git" and (common.parent / ".git").is_dir():
+            return common.parent
+
+        # A submodule or --separate-git-dir checkout can keep its Git
+        # directory anywhere. Only trust the current top level when this
+        # checkout itself owns that directory, never a linked worktree.
+        proc = self._run("rev-parse", "--absolute-git-dir", "--show-toplevel")
+        paths = proc.stdout.splitlines()
+        if proc.returncode or len(paths) != 2 or "\ufffd" in proc.stdout:
+            return None
+        if Path(paths[0]).resolve() == common:
+            return Path(paths[1]).resolve()
+        return None
+
     def hooks_dir(self) -> Path | None:
         """The directory git will look in for this repository's hooks.
 
