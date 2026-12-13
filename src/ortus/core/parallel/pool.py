@@ -1,0 +1,328 @@
+"""Bounded worker pool feeding one ordered integration consumer.
+
+The coordinator is the only tracker and run-state writer. Workers run in their
+own process groups, polled through the supervisor; integration happens one
+candidate at a time behind an injectable callback. Admissions pause while a
+candidate is being published, while polling and validation keep going.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import heapq
+from collections.abc import Awaitable, Callable, Iterable, Mapping
+from dataclasses import dataclass
+from typing import Any, Literal, Protocol
+
+from ortus.core.parallel.claims import ClaimManager
+from ortus.core.parallel.conflicts import Edges
+from ortus.core.parallel.events import EventLog
+from ortus.core.parallel.handoff import CandidateReceipt, validate_candidate
+from ortus.core.parallel.private_git import HandoffError
+from ortus.core.parallel.scheduler import Eligibility, Reservations, select_batch
+from ortus.core.parallel.state import Run, StateError, work_revision
+from ortus.core.parallel.worker import WorkerEvent
+
+#: What an integration callback reports for one candidate.
+Outcome = Literal["confirmed", "retry", "parked", "pending"]
+OUTCOMES: frozenset[str] = frozenset({"confirmed", "retry", "parked", "pending"})
+
+#: The supervisor polls every live group at least this often.
+MAX_INTERVAL = 1.0
+
+
+class Workers(Protocol):
+    """The slice of AttemptSupervisor the pool drives, bound to its launch settings."""
+
+    async def launch(self, attempt_id: str) -> WorkerEvent | None: ...
+
+    def poll(self, attempt_id: str) -> WorkerEvent | None: ...
+
+    def stop_all(self) -> None: ...
+
+
+#: Refresh eligibility and live reservations: the queue and its conflict edges.
+Intake = Callable[[Run], tuple[Iterable[Eligibility], Edges]]
+Integrate = Callable[[CandidateReceipt], Awaitable[Outcome]]
+Validate = Callable[[ClaimManager, str, WorkerEvent], "CandidateReceipt | None"]
+
+
+@dataclass(frozen=True)
+class PoolResult:
+    confirmed: tuple[str, ...]
+    parked: tuple[str, ...]
+    pending: tuple[str, ...]
+    review: tuple[str, ...]
+
+
+class Coordinator:
+    """One event loop. Admit within the job and task caps, integrate in arrival order."""
+
+    def __init__(
+        self,
+        claims: ClaimManager,
+        run_id: str,
+        *,
+        workers: Workers,
+        intake: Intake,
+        integrate: Integrate,
+        base_oid: Callable[[], str],
+        events: EventLog,
+        jobs: int,
+        tasks: int,
+        validate: Validate = validate_candidate,
+        interval: float = MAX_INTERVAL,
+    ):
+        if jobs < 1 or tasks < 0:
+            raise ValueError("jobs must be positive and tasks nonnegative")
+        if not 0 < interval <= MAX_INTERVAL:
+            raise ValueError(f"poll interval must be within (0, {MAX_INTERVAL}]")
+        self.claims = claims
+        self.store = claims.store
+        self.run_id = run_id
+        self.workers = workers
+        self.intake = intake
+        self.integrate = integrate
+        self.base_oid = base_oid
+        self.events = events
+        self.jobs = jobs
+        self.tasks = tasks
+        self.validate = validate
+        self.interval = interval
+        self._running: dict[str, str] = {}  # attempt ID -> issue ID
+        self._retries: list[str] = []  # claimed replacement attempts
+        self._queue: list[tuple[int, str, str, CandidateReceipt]] = []
+        self._integrating: asyncio.Task[Outcome] | None = None
+        self._current: tuple[str, str] | None = None
+        self._parked: list[str] = []
+        self._pending: list[str] = []
+        self._review: list[str] = []
+        self._wake: asyncio.Event | None = None
+        self._waits: dict[str, tuple[str, str]] = {}
+        self._stopping = False
+
+    # -- control -----------------------------------------------------------
+
+    def request_stop(self) -> None:
+        """Stop admitting, signal every group and keep polling until they exit."""
+        if not self._stopping:
+            self._stopping = True
+            self.workers.stop_all()
+        if self._wake is not None:
+            self._wake.set()
+
+    def _run(self) -> Run:
+        return self.store.load(self.run_id)
+
+    def _confirmed(self, run: Run) -> frozenset[str]:
+        # Distinct confirmed issues in this run, never a global close count.
+        return Reservations.from_run(run).confirmed
+
+    @property
+    def _busy(self) -> bool:
+        if self._stopping:
+            # Queued candidates and retries stay durable for the next run.
+            return bool(self._running or self._integrating)
+        return bool(
+            self._running or self._retries or self._queue or self._integrating
+        )
+
+    # -- loop --------------------------------------------------------------
+
+    async def run(self) -> PoolResult:
+        self._wake = asyncio.Event()
+        while True:
+            self._wake.clear()
+            await self._poll()
+            await self._finish_integration()
+            self._start_integration()
+            if not self._stopping and self._integrating is None:
+                await self._launch_retries()
+                await self._admit()
+            if not self._busy:
+                break
+            if self._integrating is not None and self._integrating.done():
+                continue
+            try:
+                await asyncio.wait_for(self._wake.wait(), self.interval)
+            except asyncio.TimeoutError:
+                pass
+        run = self._run()
+        return PoolResult(
+            tuple(sorted(self._confirmed(run))),
+            tuple(self._parked),
+            tuple(self._pending),
+            tuple(self._review),
+        )
+
+    async def _poll(self) -> None:
+        # Same-tick exits are observed in issue order, so the persisted arrival
+        # sequence already carries the issue-ID tie-break.
+        for attempt_id, _ in sorted(self._running.items(), key=lambda kv: kv[1]):
+            event = self.workers.poll(attempt_id)
+            if event is not None:
+                del self._running[attempt_id]
+                self._completed(event)
+
+    def _completed(self, event: WorkerEvent) -> None:
+        run = self._run()
+        claim = run.owner(event.attempt_id)
+        key, attempt = claim.issue_id, claim.current
+        if event.outcome != "candidate":
+            if event.outcome == "interrupted":
+                self._review.append(key)
+            else:
+                self._parked.append(key)
+            self.events.emit(
+                "worker-exit",
+                issue=key,
+                attempt=event.attempt_id,
+                result=event.outcome,
+                reason=event.reason or None,
+            )
+            return
+        try:
+            receipt = self.validate(self.claims, self.run_id, event)
+        except (HandoffError, StateError) as exc:
+            # The rejected packet stays quarantined for operator review.
+            self._review.append(key)
+            self.events.emit(
+                "handoff-rejected",
+                issue=key,
+                attempt=event.attempt_id,
+                evidence="parked",
+                reason=str(exc),
+            )
+            return
+        if receipt is None:
+            return  # A duplicate handoff earns no queue entry.
+        arrival = attempt.arrival
+        if arrival is None:
+            raise StateError("handoff without a persisted arrival")
+        heapq.heappush(self._queue, (arrival, key, event.attempt_id, receipt))
+        self.events.emit(
+            "enqueue",
+            issue=key,
+            attempt=event.attempt_id,
+            base=attempt.base_oid,
+            extra={"arrival": arrival},
+        )
+
+    def _start_integration(self) -> None:
+        if self._integrating is not None or not self._queue or self._stopping:
+            return
+        _, key, attempt_id, receipt = heapq.heappop(self._queue)
+        self._current = (key, attempt_id)
+        self.events.phase("integrate", issue=key, attempt=attempt_id)
+        task = asyncio.ensure_future(self.integrate(receipt))
+        wake = self._wake
+        assert wake is not None
+        task.add_done_callback(lambda _: wake.set())
+        self._integrating = task
+
+    async def _finish_integration(self) -> None:
+        task = self._integrating
+        if task is None or not task.done():
+            return
+        self._integrating = None
+        assert self._current is not None
+        key, attempt_id = self._current
+        self._current = None
+        outcome = task.result()
+        if outcome not in OUTCOMES:
+            raise StateError(f"unknown integration outcome {outcome!r}")
+        run = self._run()
+        claim = next(c for c in run.claims if c.issue_id == key)
+        if outcome == "confirmed":
+            if claim.current.phase != "confirmed":
+                raise StateError(f"{key} reported confirmed without a receipt")
+        elif outcome == "retry":
+            replacement = claim.current
+            if replacement.attempt_id == attempt_id or replacement.phase != "claimed":
+                raise StateError(f"{key} reported retry without a replacement")
+            self._retries.append(replacement.attempt_id)
+        elif outcome == "parked":
+            self._parked.append(key)
+        else:
+            self._pending.append(key)
+        self.events.emit(
+            "integrated" if outcome == "confirmed" else outcome,
+            issue=key,
+            attempt=attempt_id,
+            evidence=outcome,
+        )
+
+    async def _launch_retries(self) -> None:
+        # A retry keeps its task slot and waits only for a free worker.
+        while self._retries and len(self._running) < self.jobs:
+            attempt_id = self._retries.pop(0)
+            key = self._run().owner(attempt_id).issue_id
+            await self._launch(key, attempt_id)
+
+    async def _admit(self) -> None:
+        """Claim one dispatch at a time, refreshing the tracker after each."""
+        while not self._stopping:
+            run = self._run()
+            try:
+                queue, edges = self.intake(run)
+                queue = tuple(queue)
+            except HandoffError as exc:
+                # An unsafe live sample withholds every admission this tick.
+                self.events.emit("admission-withheld", reason=str(exc))
+                return
+            packets: Mapping[str, Mapping[str, Any]] = {
+                entry.issue["id"]: entry.issue
+                for entry in queue
+                if entry.reason == "eligible"
+            }
+            batch = select_batch(
+                queue,
+                edges,
+                Reservations.from_run(run),
+                jobs=self.jobs,
+                tasks=self.tasks,
+            )
+            for decision in batch.decisions:
+                state = (decision.reason, decision.blocker)
+                if decision.reason == "dispatch":
+                    self._waits.pop(decision.issue_id, None)
+                elif self._waits.get(decision.issue_id) != state:
+                    # Record a wait once per reason, not once per tick.
+                    self._waits[decision.issue_id] = state
+                    self.events.wait(
+                        decision.issue_id,
+                        None,
+                        reason=decision.reason,
+                        peer=decision.blocker or None,
+                    )
+            if not batch.dispatch:
+                return
+            issue = packets[batch.dispatch[0]]
+            result = self.claims.claim(run, issue, base_oid=self.base_oid())
+            claim = result.run.owner(result.attempt_id)
+            if claim.revision != work_revision(issue):
+                raise StateError(f"{claim.issue_id} claimed a different revision")
+            if result.outcome == "claimed":
+                self.events.phase("launch", issue=claim.issue_id, attempt=result.attempt_id)
+                await self._launch(claim.issue_id, result.attempt_id)
+            elif result.outcome == "review":
+                self._review.append(claim.issue_id)
+                self.events.emit(
+                    "claim-review",
+                    issue=claim.issue_id,
+                    attempt=result.attempt_id,
+                    reason=result.reason,
+                )
+            # "refresh" falls through to a fresh read of tracker and run.
+
+    async def _launch(self, key: str, attempt_id: str) -> None:
+        event = await self.workers.launch(attempt_id)
+        if event is None:
+            self._running[attempt_id] = key
+        elif event.outcome == "review":
+            self._review.append(key)
+            self.events.emit(
+                "launch-review", issue=key, attempt=attempt_id, reason=event.reason
+            )
+        elif event.outcome != "refresh":
+            self._completed(event)
