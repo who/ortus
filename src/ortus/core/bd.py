@@ -893,6 +893,140 @@ class BdClient:
         if "--claim" not in update_help or "--if-assignee" not in release_help:
             raise BdError([self.binary], 1, "atomic claim/unclaim support is required")
 
+    def require_parallel_guards(self) -> None:
+        """Probe the CLI without creating or changing a tracker issue."""
+        update, _ = self._run("update", "--help")
+        unclaim, _ = self._run("unclaim", "--help")
+        # A flag mentioned in usage or in another flag's description may
+        # be absent from the actual options of an older binary.
+        option = re.compile(r"^[ \t]*(?:-\w, )?(--[\w-]+)\b", re.MULTILINE)
+        required = {
+            "--claim",
+            "--actor",
+            "--if-status",
+            "--if-assignee",
+            "--status",
+            "--assignee",
+            "--set-metadata",
+        }
+        missing = sorted(required.difference(option.findall(update)))
+        if "--if-assignee" not in option.findall(unclaim):
+            missing.append("unclaim --if-assignee")
+        for check in ("open children", "live blocker"):
+            if check not in update:
+                missing.append(check)
+        if missing:
+            raise BdError(
+                [self.binary], 1, "missing parallel guards: " + ", ".join(missing)
+            )
+
+    def _update_owned(
+        self, issue_id: str, actor: str, *, token: str | None
+    ) -> dict[str, Any]:
+        """Compare status and owner in the same write as the close or release."""
+        if not issue_id.strip() or not actor.strip():
+            raise ValueError("guarded update requires an issue id and actor")
+        self.require_parallel_guards()
+        if token is None:
+            changes = ("--status", "open", "--assignee", "")
+        else:
+            changes = (
+                "--status",
+                "closed",
+                "--set-metadata",
+                f"ortus_publication={token}",
+            )
+
+        def verified(row: dict[str, Any]) -> bool:
+            if row.get("id") != issue_id:
+                return False
+            if token is None:
+                return row.get("status") == "open" and not row.get("assignee")
+            metadata = row.get("metadata")
+            return (
+                row.get("status") == "closed"
+                and row.get("assignee") == actor
+                and isinstance(metadata, dict)
+                and metadata.get("ortus_publication") == token
+            )
+
+        with self.no_snapshot():
+            self._fresh_claims.pop(issue_id, None)
+            if token is not None:
+                current = self.show(issue_id)
+                if verified(current):
+                    return current
+            try:
+                self._run(
+                    "--actor",
+                    actor,
+                    "update",
+                    "--if-status",
+                    "in_progress",
+                    "--if-assignee",
+                    actor,
+                    *changes,
+                    "--",
+                    issue_id,
+                )
+            except BdError as exc:
+                if exc.returncode == 13:
+                    raise BdError(
+                        exc.argv, 13, "claim ownership changed: " + exc.stderr
+                    ) from exc
+                # Only the unique receipt can prove a write after a lost reply.
+                result = self.show(issue_id)
+                if token is None or not verified(result):
+                    raise
+                return result
+            result = self.show(issue_id)
+            if not verified(result):
+                raise BdError(
+                    [self.binary, "show", issue_id], 1, "unverified guarded update"
+                )
+            return result
+
+    def close_owned(self, issue_id: str, actor: str, token: str) -> dict[str, Any]:
+        """Close with the unique token persisted in this publication's intent."""
+        if not token.strip():
+            raise ValueError("close requires a publication token")
+        return self._update_owned(issue_id, actor, token=token)
+
+    def release_recovered(
+        self, issue_id: str, actor: str, *, attempt_id: str
+    ) -> dict[str, Any]:
+        """Release only a durable pre-launch release intent with no work to save."""
+        from ortus.core.parallel.state import RunStore
+
+        matches = [
+            claim.current
+            for run in RunStore(self.repo).unfinished()
+            for claim in run.claims
+            if claim.issue_id == issue_id
+            and claim.actor == actor
+            and claim.current.attempt_id == attempt_id
+            and claim.current.phase == "releasing"
+        ]
+        if len(matches) != 1:
+            raise BdError(
+                [self.binary, "update", issue_id], 1, "no matching release intent"
+            )
+        workspace = Path(matches[0].workspace)
+        try:
+            workspace.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            if (
+                workspace.is_symlink()
+                or not workspace.is_dir()
+                or any(workspace.iterdir())
+            ):
+                raise BdError(
+                    [self.binary, "update", issue_id], 1, "workspace is not empty"
+                )
+        return self._update_owned(issue_id, actor, token=None)
+
     def claim(self, issue_id: str, actor: str) -> dict[str, Any]:
         """Acquire a fresh claim and reload its authoritative assignee/status."""
         if not issue_id or not actor:
