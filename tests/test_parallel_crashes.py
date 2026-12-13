@@ -347,7 +347,6 @@ class _Env:
             start=lambda: None,
             services=self.services,
             log_path=logs / f"grind-{uuid4().hex[:8]}.log",
-            release=True,
         )
 
     def services(self, claims: ClaimManager, run_id: str, events: EventLog) -> Services:

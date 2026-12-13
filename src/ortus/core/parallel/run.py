@@ -5,8 +5,7 @@ order is fixed: an unfinished run is recovered first, because a pending
 publication can itself account for a dirty checkout, and only then does the
 clean startup probe run before any new claim. Services are injected through
 one factory so hermetic tests exercise this exact path with controllable
-workers and tracker. Public dispatch stays behind ``_RELEASED`` until the
-acceptance suites pass; there is no environment or flag bypass.
+workers and tracker; production dispatch builds them from the real backend.
 """
 
 from __future__ import annotations
@@ -65,9 +64,6 @@ from ortus.core.parallel.transport import ModelRelay
 from ortus.core.parallel.verify import CombinedVerification, verify_combined
 from ortus.core.parallel.worker import AttemptSupervisor, WorkerEvent
 
-#: Private release gate. Only injected tests pass ``release=True``.
-_RELEASED = False
-DISABLED = "parallel preflight passed; parallel dispatch is disabled in this release"
 #: Stale preparations refreshed before the candidate is parked for review.
 _STALE_LIMIT = 3
 
@@ -168,28 +164,16 @@ def run_parallel(
     start: Callable[[], None],
     services: ServiceFactory,
     log_path: Path,
-    release: bool | None = None,
 ) -> ParallelOutcome:
     """Recover, probe, then drive the coordinator. Call under ``grind_flock``.
 
-    ``start`` is the read-only clean-start probe. A closed gate never writes:
-    an unfinished run is reported for recovery, a fresh one is probed and
-    refused.
+    ``start`` is the read-only clean-start probe. It runs before any new run
+    record or claim is written, so a refused probe leaves no trace.
     """
     if jobs < 2:
         raise ValueError("run_parallel handles more than one job")
-    if release is None:
-        release = _RELEASED
     store = RunStore(repo)
     unfinished = store.unfinished()
-    if not release:
-        if unfinished:
-            raise StartupError(
-                f"unfinished parallel run {unfinished[0].run_id} requires recovery; "
-                "parallel recovery is disabled in this release"
-            )
-        start()
-        raise StartupError(DISABLED)
     if len(unfinished) > 1:
         raise StartupError(
             "several unfinished parallel runs: "

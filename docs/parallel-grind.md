@@ -6,10 +6,11 @@ holding the repository lock, claims issues, admits workers, and integrates
 their candidates one at a time onto the integration branch. `--jobs 1` (the
 default) is the ordinary serial grind and is unchanged.
 
-**Status: disabled in this release.** Every startup check below runs, and then
-grind stops with `parallel dispatch is disabled in this release`. The parallel
-path stays gated until its acceptance suites pass; no environment variable or
-hidden flag bypasses the gate.
+**Status: enabled for explicit `--jobs` above one.** The concurrency, crash
+and confinement suites pass on Linux and macOS. Parallel grind runs only when
+you ask for it: the default stays at one job, and every startup check below
+still runs before any claim. A host that fails the isolation probe is refused
+rather than run unconfined.
 
 ## Supported operation
 

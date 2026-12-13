@@ -1,4 +1,4 @@
-"""The internal parallel run path through the CLI, behind the release gate."""
+"""The parallel run path through the public CLI, with injected services."""
 
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ from typer.testing import CliRunner
 from ortus.cli import app
 from ortus.commands import grind
 from ortus.core.parallel import preflight
-from ortus.core.parallel import run as parallel_run
 from ortus.core.parallel.claims import ClaimManager
 from ortus.core.parallel.events import read_events
 from ortus.core.parallel.pool import PoolResult
@@ -102,23 +101,17 @@ def _unfinished(rig) -> str:  # noqa: F811
     return attempt
 
 
-def test_seam(cli, rig, monkeypatch) -> None:  # noqa: F811
+def test_seam(cli, rig) -> None:  # noqa: F811
     _unfinished(rig)
     before = rig.run
 
-    # The public gate is closed: nothing recovers, claims or launches.
-    result, text = cli["invoke"]()
-    assert result.exit_code == 1, text
-    assert "requires recovery" in text and "disabled in this release" in text
-    assert rig.run == before and cli["calls"] == []
-
-    # A dry run never recovers, even behind an open gate.
-    monkeypatch.setattr(parallel_run, "_RELEASED", True)
+    # A dry run never recovers: nothing recovers, claims or launches.
     result, text = cli["invoke"]("--dry-run")
     assert result.exit_code == 1 and "requires recovery" in text
+    assert "ortus grind . --jobs 2" in text
     assert rig.run == before and cli["calls"] == []
 
-    # Through the internal seam: recovery, then the clean probe, then the pool.
+    # Through the public command: recovery, then the clean probe, then the pool.
     result, text = cli["invoke"]()
     assert result.exit_code == 0, text
     assert cli["calls"] == ["services", "start epoch=1"]
@@ -150,10 +143,9 @@ def test_seam(cli, rig, monkeypatch) -> None:  # noqa: F811
         ("interrupted", 1, "1 review"),
     ],
 )
-def test_exit(cli, rig, monkeypatch, outcome, status, count) -> None:  # noqa: F811
+def test_exit(cli, rig, outcome, status, count) -> None:  # noqa: F811
     attempt = _claim(rig, "b")
     _freeze(rig, attempt, arrival=1)
-    monkeypatch.setattr(parallel_run, "_RELEASED", True)
     if outcome in ("parked", "pending"):
 
         async def integrate(receipt):
@@ -214,7 +206,7 @@ def test_docs() -> None:
     assert "(docs/parallel-grind.md)" in readme
     lowered = guide.lower()
     for phrase in (
-        "disabled in this release",
+        "enabled for explicit",
         "linux",
         "macos",
         "one machine",

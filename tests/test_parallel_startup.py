@@ -156,7 +156,9 @@ def test_unsafe_start(rig, tracker, monkeypatch, case, diagnostic):
     before = snapshot()
     with _holder(repo) if case == "locked" else nullcontext():
         mode = "required" if case == "graph" else "off"
-        result = invoke(repo, "--jobs", "2", "--codegraph", mode)
+        # A real run recovers first; only a dry run reports and writes nothing.
+        preview = ["--dry-run"] if case == "recovery" else []
+        result = invoke(repo, "--jobs", "2", "--codegraph", mode, *preview)
     assert result.exit_code == 1, result.output
     assert diagnostic in _diagnostic_text(result.output), result.output
     assert snapshot() == before
@@ -178,16 +180,28 @@ def test_pending_serial(rig, tracker, args, preview):
 
 
 @pytest.mark.parametrize("local_only", [False, True])
-def test_disabled(rig, tracker, monkeypatch, local_only):
+def test_dispatch_after_preflight(rig, tracker, monkeypatch, local_only):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "fake-key")
     if local_only:
         git(rig.repo, "remote", "remove", "origin")
-    isolation = Mock(return_value=True)
+    order: list[str] = []
+    isolation = Mock(side_effect=lambda repo: order.append("isolation") or True)
     monkeypatch.setattr(preflight, "probe_isolation", isolation)
-    before = rig.store.runs()
+    monkeypatch.setattr(preflight, "probe_transport", lambda: order.append("transport"))
+
+    def services(repo, bd, settings):
+        assert settings.jobs == 4
+
+        def build(claims, run_id, events):
+            order.append("dispatch")
+            raise preflight.StartupError("stopped at dispatch")
+
+        return build
+
+    monkeypatch.setattr(grind, "_parallel_services", services)
     result = invoke(rig.repo, "--jobs", "4", "--tasks", "1", "--codegraph", "off")
     assert result.exit_code == 1
-    assert "parallel dispatch is disabled" in _diagnostic_text(result.output), result.output
+    assert "stopped at dispatch" in _diagnostic_text(result.output), result.output
     tracker.require_parallel_guards.assert_called_once_with()
     isolation.assert_called_once_with(rig.repo)
-    assert rig.store.runs() == before
+    assert order == ["isolation", "transport", "dispatch"]

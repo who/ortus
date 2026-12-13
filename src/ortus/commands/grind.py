@@ -1871,7 +1871,7 @@ def grind(
     ),
     jobs: Annotated[
         int,
-        typer.Option("--jobs", min=1, help="Worker count. Above one, run parallel preflight only."),
+        typer.Option("--jobs", min=1, help="Worker count. Above one, run the parallel coordinator."),
     ] = 1,
 ) -> None:
     """Drive the bd queue via a subprocess-per-task /goal loop (ortus-3ico)."""
@@ -1935,7 +1935,7 @@ def grind(
                             f"parallel preflight for {jobs} jobs on {integration_branch}: "
                             "check committed branch, clean checkout, origin, programs, "
                             f"tracker guards, CodeGraph ({codegraph_mode.value}) and "
-                            "worker isolation. Parallel dispatch is disabled."
+                            "worker isolation, then dispatch through the coordinator."
                         )
                         return
                     bd = _make_bd(target)

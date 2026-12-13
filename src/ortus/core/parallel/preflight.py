@@ -36,8 +36,8 @@ def check_recovery(repo: Path, *, parallel: bool) -> None:
     run = pending[0]
     if parallel:
         raise StartupError(
-            f"unfinished parallel run {run.run_id} requires recovery; "
-            "parallel recovery is disabled in this release"
+            f"unfinished parallel run {run.run_id} requires recovery; a dry run "
+            "never recovers.\nRecover with ortus grind . --jobs 2"
         )
     raise StartupError(
         f"unfinished parallel run {run.run_id}\nRecover with ortus grind . --jobs 2"
