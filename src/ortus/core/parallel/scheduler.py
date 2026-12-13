@@ -150,7 +150,10 @@ def select_batch(
             decisions.append(Decision(key, "jobs"))
             continue
         if cpu is not None and (key in cpu.refused or len(selected) >= cpu.room):
+            # Unlike the monotone job and task caps, a refusal can be specific
+            # to this issue, so it keeps its conflicts against later work.
             decisions.append(Decision(key, "cpu"))
+            owners.append(key)
             continue
         for peer in owners:
             evidence = edges.get((min(key, peer), max(key, peer)))
