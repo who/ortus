@@ -200,6 +200,22 @@ def test_restart_state(repo: Path) -> None:
     assert RunStore(repo).unfinished() == ()
 
 
+def _snapshot_metadata(path: Path) -> tuple[int, ...]:
+    """Return the fields validation must preserve, excluding access time."""
+    info = path.lstat()
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_mode,
+        info.st_nlink,
+        info.st_uid,
+        info.st_gid,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
 @pytest.mark.parametrize(
     "damage",
     [
@@ -254,10 +270,13 @@ def test_invalid_record(repo: Path, damage: str) -> None:
         payload = json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
         envelope["sha256"] = hashlib.sha256(payload).hexdigest()
         path.write_text(json.dumps(envelope, sort_keys=True, separators=(",", ":")))
-    before = path.lstat()
+        if damage == "unsafe-workspace":
+            # Let a validation read advance atime even on relatime mounts.
+            os.utime(path, ns=(0, path.lstat().st_mtime_ns), follow_symlinks=False)
+    before = _snapshot_metadata(path)
     with pytest.raises(StateError):
         RunStore(repo).unfinished()
-    assert path.lstat() == before
+    assert _snapshot_metadata(path) == before
 
 
 def test_revision_binds_only_work() -> None:
