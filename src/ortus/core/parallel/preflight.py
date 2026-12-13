@@ -13,6 +13,7 @@ from ortus.core.config import VERIFICATION_FULL
 from ortus.core.git import GitClient
 from ortus.core.grind_loop import OrphanPolicy
 from ortus.core.parallel.state import RunStore
+from ortus.core.parallel.transport import TransportError, probe_transport
 
 
 class StartupError(RuntimeError):
@@ -115,3 +116,7 @@ def check_start(
         raise StartupError(
             "parallel grind requires worker isolation. Probe unavailable or failed."
         )
+    try:
+        probe_transport()
+    except TransportError as exc:
+        raise StartupError(str(exc)) from None

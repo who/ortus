@@ -179,6 +179,7 @@ def test_pending_serial(rig, tracker, args, preview):
 
 @pytest.mark.parametrize("local_only", [False, True])
 def test_disabled(rig, tracker, monkeypatch, local_only):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fake-key")
     if local_only:
         git(rig.repo, "remote", "remove", "origin")
     isolation = Mock(return_value=True)
