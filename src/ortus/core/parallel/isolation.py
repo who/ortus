@@ -133,6 +133,31 @@ def _mac_toolchain() -> list[str]:
     ]
 
 
+def _xcode_info_plists() -> list[str]:
+    """The selected Xcode bundle's Contents/Info.plist, as named and resolved.
+
+    The xcrun shim stats this file beside the developer directory before it
+    runs a tool. Command Line Tools, a missing developer directory, or one
+    outside an .app bundle yield nothing.
+    """
+    developer = _developer_dir()
+    if not developer or not os.path.isdir(os.path.realpath(developer)):
+        return []
+    plists: list[str] = []
+    for spelling in (developer, os.path.realpath(developer)):
+        path = Path(spelling)
+        contents = path.parent
+        if (
+            path.name == "Developer"
+            and contents.name == "Contents"
+            and contents.parent.suffix == ".app"
+        ):
+            plist = str(contents / "Info.plist")
+            if plist not in plists:
+                plists.append(plist)
+    return plists
+
+
 def _binary(name: str) -> Path:
     found = shutil.which(name)
     if not found or not Path(found).is_file():
@@ -264,6 +289,11 @@ class WorkerSandbox:
         for directory in _XCODE_SELECT_METADATA:
             rules.append(
                 f'(allow file-read-metadata (literal "{_seatbelt_escape(directory)}"))'
+            )
+        for plist in _xcode_info_plists():
+            # The bundle's Info.plist metadata only, never the bundle itself.
+            rules.append(
+                f'(allow file-read-metadata (literal "{_seatbelt_escape(plist)}"))'
             )
         for directory in _XCRUN_DIRS:
             literal = _seatbelt_literal(Path(directory))

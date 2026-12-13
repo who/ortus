@@ -228,6 +228,29 @@ def test_darwin_profile_developer_dir_tolerates_xcode_select(monkeypatch, failur
     assert isolation._developer_dir() is None
 
 
+def test_darwin_profile_allows_xcode_info_plist_metadata(rig, monkeypatch):
+    _, profile = _darwin_profile(rig, monkeypatch)
+    for bundle in ("/Applications/Xcode.app", "/Applications/Xcode_16.2.app"):
+        plist = f"{bundle}/Contents/Info.plist"
+        rule = f'(allow file-read-metadata (literal "{plist}"))'
+        assert profile.count(rule) == 1
+        assert f'(allow file-read* (literal "{plist}"))' not in profile
+        assert f'(subpath "{bundle}")' not in profile
+        assert f'(subpath "{bundle}/Contents")' not in profile
+
+
+@pytest.mark.parametrize("developer", [_CLT, "/opt/Developer", None])
+def test_darwin_profile_info_plist_absent_outside_xcode(rig, monkeypatch, developer):
+    _, profile = _darwin_profile(
+        rig, monkeypatch, developer=developer, dirs=(_CLT, "/opt/Developer")
+    )
+    assert "Info.plist" not in profile
+    monkeypatch.setattr(
+        isolation, "_developer_dir", lambda: "/nonexistent/X.app/Contents/Developer"
+    )
+    assert isolation._xcode_info_plists() == []
+
+
 def test_darwin_profile_allows_root_literal_and_startup_sysctls(rig, monkeypatch):
     _, profile = _darwin_profile(rig, monkeypatch)
     assert profile.count('(allow file-read-data (literal "/"))') == 1
@@ -254,8 +277,15 @@ def test_darwin_profile_denies_broad_and_new_writes(rig, monkeypatch):
         "/System/Volumes",
         "/Library",
     }
+    broad |= {
+        "/Applications/Xcode.app",
+        "/Applications/Xcode.app/Contents",
+        "/Applications/Xcode_16.2.app",
+        "/Applications/Xcode_16.2.app/Contents",
+    }
     for path in broad:
         assert f'(subpath "{path}")' not in profile
+    assert "Info.plist" in profile
     writes = [
         line for line in lines if line.startswith("(allow ") and "file-write" in line
     ]
