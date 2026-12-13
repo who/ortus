@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import signal
 import subprocess
@@ -22,9 +23,11 @@ from ortus.core.codegraph import (
     require_handshake,
     sync_before_launch,
 )
+from ortus.core.parallel.budget import SuiteBudget, SuiteLease
 from ortus.core.parallel.claims import ClaimManager
 from ortus.core.parallel.contract import RetryInput, WorkerResult, WorkerSpec
 from ortus.core.parallel.isolation import WorkerSandbox
+from ortus.core.parallel.scope import parse_scope
 from ortus.core.parallel.state import Attempt, Run, StateError
 from ortus.core.parallel.transport import RelaySettings
 from ortus.core.parallel.workspace import AttemptWorkspace
@@ -46,6 +49,7 @@ class _Handle:
     spec: WorkerSpec
     logs: Path
     deadline: float | None
+    lease: SuiteLease
     kill_at: float | None = None
 
 
@@ -97,11 +101,13 @@ class AttemptSupervisor:
         run_id: str,
         *,
         clock: Callable[[], float] = time.monotonic,
+        budget: SuiteBudget | None = None,
     ):
         self.claims = claims
         self.store = claims.store
         self.run_id = run_id
         self.clock = clock
+        self.budget = budget or SuiteBudget()
         self._handles: dict[str, _Handle] = {}
         self._stopping = False
 
@@ -116,7 +122,7 @@ class AttemptSupervisor:
         *,
         profile: AgentProfile,
         codegraph: CodeGraphMode,
-        slots: int,
+        slots: int | None = None,
         timeout: float,
         retry: RetryInput | None = None,
     ) -> WorkerEvent | None:
@@ -138,11 +144,14 @@ class AttemptSupervisor:
             spec = WorkerSpec.from_run(intent.run, attempt_id, graph, retry=retry)
             return spec, spec.prepare(profile=profile)
 
+        lease = None
         try:
             spec, argv = await asyncio.to_thread(prepare)
+            scope = parse_scope(ws.checkout, json.loads(spec.issue_json))
+            lease = await self.budget.acquire(scope, slots=slots)
             if self._stopping:
                 raise StateError("dispatch stopped")
-            proc = await WorkerSandbox(ws, relay).start_gated(argv, slots=slots)
+            proc = await WorkerSandbox(ws, relay).start_gated(argv, lease=lease)
             assert proc.stdin is not None
             try:
                 with proc.stdin:
@@ -168,8 +177,9 @@ class AttemptSupervisor:
                     receipt = run.owner(attempt_id).current
                     deadline = self.clock() + timeout if timeout else None
                     self._handles[attempt_id] = _Handle(
-                        proc, receipt, spec, ws.logs, deadline
+                        proc, receipt, spec, ws.logs, deadline, lease
                     )
+                    lease = None  # The handle now owns it until group exit.
                     os.write(proc.stdin.fileno(), b"G")
             except BaseException:
                 # EOF aborts an unreleased bootstrap even on coordinator death.
@@ -190,6 +200,9 @@ class AttemptSupervisor:
             reason = f"launch failed: {exc}"
             self.store.advance(run, attempt_id, "parked", stop_reason=reason)
             return WorkerEvent(attempt_id, "failure", reason)
+        finally:
+            if lease is not None:
+                lease.release()
         return None
 
     def checkpoint(self, attempt_id: str, reason: str) -> None:
@@ -238,6 +251,7 @@ class AttemptSupervisor:
 
         code = handle.process.wait()
         del self._handles[attempt_id]
+        handle.lease.release()
         if current.stop_reason == "interrupted":
             # Remain unfinished so restart must reconcile the private workspace.
             return WorkerEvent(attempt_id, "interrupted", current.stop_reason)

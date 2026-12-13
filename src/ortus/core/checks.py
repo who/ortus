@@ -40,6 +40,7 @@ from pathlib import Path
 
 from ortus.core import readiness
 from ortus.core.git import GitClient
+from ortus.core.parallel.budget import SuiteLease
 from ortus.core.spill import (
     default_spill_dir,
     spill_large_output,
@@ -330,6 +331,7 @@ def _execute(
     timeout_seconds: float,
     output_limit: int,
     spill_dir: Path | None = None,
+    env: dict[str, str] | None = None,
 ) -> _Execution:
     """Run one work-spec command through the shell; file-captured, never cut.
 
@@ -348,6 +350,7 @@ def _execute(
         process = subprocess.Popen(
             command,
             shell=True,
+            env=env,
             cwd=str(cwd),
             stdin=subprocess.DEVNULL,
             stdout=sink,
@@ -423,6 +426,7 @@ def _materialize_tree(
     timeout_seconds: float,
     output_limit: int,
     spill_dir: Path | None = None,
+    env: dict[str, str] | None = None,
 ) -> EnvironmentFailure | None:
     """Clone `ref` at `target` and prepare its environment; None on success.
 
@@ -444,6 +448,7 @@ def _materialize_tree(
         prepare,
         target,
         log_path,
+        env=env,
         timeout_seconds=timeout_seconds,
         output_limit=output_limit,
         spill_dir=spill_dir,
@@ -469,6 +474,7 @@ def run_checks(
     sync_command: str | None = None,
     scratch_root: Path | None = None,
     spill_dir: Path | None = None,
+    lease: SuiteLease | None = None,
 ) -> CheckRunResult:
     """Execute a work spec's Criterion checks against `ref`, one record per AC-N.
 
@@ -477,6 +483,9 @@ def run_checks(
     a per-command timeout, and removes the scratch tree afterwards. The clone
     lives outside the repository, so accidental writes stay out of the source
     tree; one clone serves every command of the run.
+
+    Parallel callers pass the lease from SuiteBudget.run for preparation and
+    checks on both trees. Serial callers inherit the ordinary environment.
 
     Captured output outlives that scratch tree. Anything larger than
     `output_limit` is copied into `spill_dir` — by default a directory beside
@@ -499,12 +508,14 @@ def run_checks(
     git = GitClient(repo)
     scratch = Path(tempfile.mkdtemp(prefix="ortus-checks-", dir=scratch_root))
     try:
+        env = lease.environment(os.environ, scratch) if lease else None
         clone = scratch / "tree"
         environment = _materialize_tree(
             git,
             ref,
             clone,
             scratch / "environment.log",
+            env=env,
             sync_command=sync_command,
             timeout_seconds=timeout_seconds,
             output_limit=output_limit,
@@ -548,6 +559,7 @@ def run_checks(
                 base_oid,
                 base_clone,
                 scratch / "environment.base.log",
+                env=env,
                 sync_command=sync_command,
                 timeout_seconds=timeout_seconds,
                 output_limit=output_limit,
@@ -565,6 +577,7 @@ def run_checks(
                 check.command,
                 clone,
                 scratch / f"{check.criterion_id}.log",
+                env=env,
                 timeout_seconds=timeout_seconds,
                 output_limit=output_limit,
                 spill_dir=spill_dir,
@@ -591,6 +604,7 @@ def run_checks(
                 check.command,
                 base_clone,
                 scratch / f"{check.criterion_id}.base.log",
+                env=env,
                 timeout_seconds=timeout_seconds,
                 output_limit=output_limit,
                 spill_dir=spill_dir,

@@ -45,6 +45,21 @@ measuring one test at a time. `auto` rather than a fixed count, so a small host
 is not oversubscribed and two grinds can share a machine. On a host without
 pytest-xdist, drop `-n auto`; the identical selection still runs serially.
 
+**Parallel grind budgets.** The parallel coordinator shares one `SuiteBudget`
+between implementation workers and integration checks. It counts CPUs in
+the process affinity mask where available, falling back to the host count
+and a minimum of one. Requests wait in arrival order. A worker keeps its
+share until its process group exits, then integration requests a fresh share
+through `SuiteBudget.run` and passes the lease to `run_checks`. Matching
+exclusive names serialize suites. Missing or unreliable scope runs alone.
+
+Each lease gives child processes a private temporary directory and limits
+build tools and numerical threads. A pytest plugin caps both `-n auto` and
+explicit counts, including for `python -m pytest`. Direct xdist gateways
+and nonpositive `--maxprocesses` values fail with a usage error. These
+settings apply only to leased processes. The one-job path and CI continue
+to use their own environments.
+
 **Verification-to-CI flag parity.** The flags above change how durations and
 timeouts are judged, and never which tests are selected. A sweep and the gate
 now distribute the same way, so the gate's `--test-timeout=180

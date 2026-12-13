@@ -20,6 +20,7 @@ import h11
 from ortus.core.claude import _seatbelt_literal
 from ortus.core.git import GitClient
 from ortus.core.parallel import transport
+from ortus.core.parallel.budget import SuiteLease
 from ortus.core.parallel.state import RunStore, StateError
 from ortus.core.parallel.transport import RelaySettings, probe_relay
 from ortus.core.parallel.workspace import AttemptWorkspace
@@ -323,19 +324,13 @@ class WorkerSandbox:
         return await self._spawn(profile, argv)
 
     async def start_gated(
-        self, argv: list[str], *, slots: int
+        self, argv: list[str], *, lease: SuiteLease
     ) -> subprocess.Popen[bytes]:
         """Leave the session leader blocked on stdin until its owner releases it."""
         if not self.relay or not argv or argv[0] != "claude":
             raise IsolationError("expected a private Claude session")
-        if type(slots) is not int or slots < 1:
-            raise IsolationError("missing worker test budget")
         prefix, env = self._profile()
-        env.update(
-            PYTEST_XDIST_AUTO_NUM_WORKERS=str(slots),
-            OMP_NUM_THREADS=str(slots),
-            OPENBLAS_NUM_THREADS=str(slots),
-        )
+        env = lease.environment(env, self.workspace.runtime)
         await self._check((prefix, env))
         logs = self.workspace.logs
         with (

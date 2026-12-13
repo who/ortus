@@ -19,6 +19,7 @@ from ortus.core.codegraph import (
 )
 from ortus.core.parallel.claims import ClaimManager
 from ortus.core.parallel.isolation import WorkerSandbox
+from ortus.core.parallel.scope import WorkScope
 from ortus.core.parallel.transport import RelaySettings
 from ortus.core.parallel.worker import AttemptSupervisor, matches_process
 from ortus.core.parallel.workspace import AttemptWorkspace
@@ -89,6 +90,11 @@ def workers(tmp_path, monkeypatch):
     with ParallelRig(tmp_path, origin=False) as rig:
         monkeypatch.setattr(rig.tracker, "no_snapshot", nullcontext, raising=False)
         manager = ClaimManager(rig.store, rig.tracker)
+        # These process-lifetime tests deliberately overlap two independent workers.
+        monkeypatch.setattr(os, "sched_getaffinity", lambda _: set(range(4)), raising=False)
+        monkeypatch.setattr(
+            "ortus.core.parallel.worker.parse_scope", lambda *_: WorkScope(None)
+        )
         supervisor = AttemptSupervisor(manager, rig.run_id, clock=rig.clock)
         processes = []
         real_start = WorkerSandbox.start_gated
