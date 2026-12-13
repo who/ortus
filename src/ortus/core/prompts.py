@@ -42,9 +42,11 @@ class PromptInfo:
     description: str  # one line for `ortus prompt list`
 
 
-# The only enumerator of the bundled runtime prompts. Every `*.md` directly
-# under src/ortus/prompts/ (not conditions/) has exactly one entry here;
-# tests reconcile the two so a new file cannot ship unnamed.
+# The private worker contract must never resolve a user or project override.
+# Keep it out of the list of prompts operators can eject and customize.
+PARALLEL_WORKER_PROMPT = "parallel-worker"
+
+# Every customizable prompt directly under src/ortus/prompts/ has one entry.
 PROMPT_REGISTRY: tuple[PromptInfo, ...] = (
     PromptInfo(
         name="goal",
@@ -106,7 +108,7 @@ def registry_entry(name: str) -> PromptInfo:
 
 
 def prompts_in_package() -> tuple[str, ...]:
-    """Stems of every bundled `*.md` directly under the prompt package.
+    """Stems of the customizable bundles directly under the prompt package.
 
     Excludes conditions/ by construction (subdirectories are not files).
     Works on both unpacked and zip-backed installs via Traversable.
@@ -117,6 +119,7 @@ def prompts_in_package() -> tuple[str, ...]:
             entry.name[: -len(".md")]
             for entry in root.iterdir()
             if entry.is_file() and entry.name.endswith(".md")
+            and entry.name != f"{PARALLEL_WORKER_PROMPT}.md"
         )
     )
 

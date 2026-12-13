@@ -674,7 +674,9 @@ def sync_before_launch(
     return result
 
 
-def phase_contract(phase: CodeGraphPhase, probe: CodeGraphProbe) -> str:
+def phase_contract(
+    phase: CodeGraphPhase, probe: CodeGraphProbe, *, private_handoff: bool = False
+) -> str:
     """Schema-backed instructions injected into every active agent phase."""
     if probe.mode is CodeGraphMode.OFF:
         return (
@@ -695,7 +697,8 @@ def phase_contract(phase: CodeGraphPhase, probe: CodeGraphProbe) -> str:
         ),
         CodeGraphPhase.IMPLEMENTATION: (
             "Confirm the work spec against repository reality and run an impact query "
-            "before editing. Session-close is still this worker's job."
+            "before editing."
+            + ("" if private_handoff else " Session-close is still this worker's job.")
         ),
         CodeGraphPhase.VERIFICATION: (
             "Independently query changed symbols, callers, callees, and impact radius. Compare "
