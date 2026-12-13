@@ -829,6 +829,16 @@ class BdClient:
         self._invalidate()
         self._run(*args)
 
+    def merge_metadata(self, issue_id: str, values: dict[str, Any]) -> None:
+        """Merge top-level metadata keys, leaving every other key in place.
+
+        `--set-metadata key=value` stores the value as a string, so nested
+        JSON goes through `--metadata`, which bd merges key by key.
+        """
+        payload = json.dumps(values, sort_keys=True, separators=(",", ":"))
+        self._invalidate()
+        self._run("update", "--metadata", payload, "--", issue_id)
+
     def close(self, issue_id: str, *, reason: str | None = None) -> None:
         """`bd close <id>`, dropping the open reading like every other write.
 

@@ -61,6 +61,25 @@ If the renderer and executor disagree about operation ordering, record `PLAN-GAP
   --notes='CodeGraph confirmed `cli.app -> run -> Executor.apply`; no out-of-scope callers.')
 ```
 
+## Optional parallel scope forecast
+
+A task may carry a forecast that lets a parallel grind run it beside other work. It is optional: readiness schema v1 never requires it, and a task without one simply runs alone. Attach it only from explicit evidence (the PRD, the concrete locations you confirmed, CodeGraph results). Never infer it from prose and never pad it out. The forecast has four lists:
+
+- `writes`: repository-relative files the task creates or edits wholesale, e.g. `src/example/commands/run.py`.
+- `changes`: symbols whose behavior the task changes, as `path::qualified.symbol`, e.g. `src/example/executor.py::Executor.apply`.
+- `uses`: symbols the task only reads or calls, in the same `path::qualified.symbol` form.
+- `exclusive`: shared resources only one task may hold at a time, as stable names such as `db:migrations`.
+
+**Unknown scope:** if you cannot name a task's footprint from evidence, omit the forecast for that task. Do not attach empty lists or guesses; a missing forecast is the safe answer.
+
+**Bind after dependencies:** the helper seals the forecast to the task's current revision, which covers its title, fields, labels and every dependency edge. Attach forecasts only after every `bd create` and `bd dep add` in the script, including any repair pass, has finished, then attach them one at a time in the same process:
+
+```bash
+python -m ortus.core.parallel.scope "$PWD" "$ID_FLAG" '{"writes": ["src/example/commands/run.py"], "changes": ["src/example/executor.py::Executor.apply"], "uses": ["src/example/render.py::render_operations"], "exclusive": []}'
+```
+
+Run it with the Python interpreter Ortus is installed in. The helper re-reads the task, adds the revision, rejects malformed or unsafe entries without writing, keeps every other metadata key, and verifies the stored value round-trips. Re-attaching an identical forecast changes nothing. **Later attachment:** any later edit to a task's fields or edges makes its forecast stale, so re-run the same command for that task after the edit.
+
 End the turn after the complete issue graph exists. The caller mechanically validates every new task and may run one fresh planning-profile repair pass against the exact defective IDs. Repair must update those IDs in place: never create replacements, close originals, or silently duplicate work.
 
 ## Issue ID handling (PREFIX-AGNOSTIC — read before generating any script)
