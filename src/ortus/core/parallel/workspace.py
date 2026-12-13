@@ -14,6 +14,7 @@ import shutil
 import socket
 import stat
 import subprocess
+import tempfile
 import venv
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -201,15 +202,34 @@ class AttemptWorkspace:
             raise StateError("workspace requires a persisted claim")
         self.root.mkdir(mode=0o700)
         self.logs.mkdir(mode=0o700)
+        self._prepare(attempt.base_oid, codegraph)
+        with (self.root / "owner").open("xb") as stream:
+            stream.write(self._marker(attempt))
+
+    @classmethod
+    @contextmanager
+    def disposable(cls, store: RunStore, base: str) -> Iterator[AttemptWorkspace]:
+        """Exercise the real allocation layout before any claim exists."""
+        store._directory(create=True)
+        with tempfile.TemporaryDirectory(
+            dir=store.root / "workspaces", prefix="probe-"
+        ) as root:
+            workspace = cls(store, Path(root).name)
+            workspace.logs.mkdir(mode=0o700)
+            try:
+                workspace._prepare(base, CodeGraphMode.OFF)
+                yield workspace
+            finally:
+                shutil.rmtree(workspace.logs)
+
+    def _prepare(self, base: str, codegraph: CodeGraphMode) -> None:
         self.runtime.mkdir(mode=0o700)
         for name in ("home", "tmp", "cache", "sockets"):
             (self.runtime / name).mkdir(mode=0o700)
         venv.EnvBuilder(symlinks=True).create(self.runtime / "venv")
-        self._clone(attempt.base_oid)
+        self._clone(base)
         if codegraph is not CodeGraphMode.OFF:
             self._index()
-        with (self.root / "owner").open("xb") as stream:
-            stream.write(self._marker(attempt))
 
     def cleanup(self) -> None:
         """Only a full confirmation receipt permits discarding candidate data."""

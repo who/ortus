@@ -298,8 +298,9 @@ async def _probe_request(port: int, token: str) -> None:
         writer.close()
 
 
-async def _probe() -> None:
-    """Test local round-trip capability without sending any operator secret."""
+@asynccontextmanager
+async def probe_relay() -> AsyncIterator[RelaySettings]:
+    """Use the real relay with a local provider and a synthetic key."""
     async def fake(reader, writer):
         await reader.readuntil(b"\r\n\r\n")
         await reader.readexactly(2)
@@ -310,10 +311,16 @@ async def _probe() -> None:
             return await asyncio.open_connection(_LOOPBACK, port)
 
         async with _session(b"probe", connect) as settings:
-            # Only the synthetic session may exercise a bridge on host loopback.
-            path = settings.socket_path
-            async with _bridge(path) if path else nullcontext(settings.port) as local_port:
-                await _probe_request(local_port, settings.token)
+            yield settings
+
+
+async def _probe() -> None:
+    """Test local round-trip capability without sending any operator secret."""
+    async with probe_relay() as settings:
+        # Only the synthetic session may exercise a bridge on host loopback.
+        path = settings.socket_path
+        async with _bridge(path) if path else nullcontext(settings.port) as local_port:
+            await _probe_request(local_port, settings.token)
 
 
 def probe_transport() -> None:

@@ -12,6 +12,7 @@ from ortus.core.codegraph import CodeGraphAdapter, CodeGraphMode
 from ortus.core.config import VERIFICATION_FULL
 from ortus.core.git import GitClient
 from ortus.core.grind_loop import OrphanPolicy
+from ortus.core.parallel.isolation import probe_isolation
 from ortus.core.parallel.state import RunStore
 from ortus.core.parallel.transport import TransportError, probe_transport
 
@@ -72,11 +73,6 @@ def check_options(
         raise StartupError("parallel grind requires full verification. Disable prototype mode.")
 
 
-def probe_isolation(repo: Path) -> bool:
-    """Fail closed until a worker isolation implementation is available."""
-    return False
-
-
 def check_start(
     git: GitClient,
     bd: BdClient,
@@ -111,10 +107,11 @@ def check_start(
     bd.require_parallel_guards()
     output.progress("grind", f"CodeGraph probe (mode={mode.value})")
     graph.probe(git.repo, mode, backend="claude")
+    output.progress("grind", "probing worker isolation in a disposable clone (may take a minute)")
     probe = isolation_probe if isolation_probe is not None else probe_isolation
     if not probe(git.repo):
         raise StartupError(
-            "parallel grind requires worker isolation. Probe unavailable or failed."
+            "parallel grind requires worker isolation. Unsupported host or failed confinement probe."
         )
     try:
         probe_transport()
