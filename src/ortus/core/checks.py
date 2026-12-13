@@ -35,7 +35,8 @@ import signal
 import subprocess
 import tempfile
 import time
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from ortus.core import readiness
@@ -86,6 +87,31 @@ DEFAULT_OUTPUT_LIMIT = 4_000
 #: `uv run` alone installs the project but not the test extras, so `pytest`
 #: fails to spawn without this.
 DEFAULT_SYNC_COMMAND = "uv sync --all-extras"
+
+
+@dataclass(frozen=True)
+class Confinement:
+    """An argv prefix and base environment every command of a run starts under.
+
+    The prefix is a sandbox launcher such as bubblewrap or ``sandbox-exec``.
+    A command runs as ``/bin/sh -c`` inside it, after changing into its tree,
+    so a launcher that fixes its own working directory still runs the command
+    where the serial runner would.
+    """
+
+    prefix: tuple[str, ...]
+    env: Mapping[str, str] = field(default_factory=dict)
+
+    def argv(self, command: str, cwd: Path) -> list[str]:
+        return [
+            *self.prefix,
+            "/bin/sh",
+            "-c",
+            'cd "$1" && exec /bin/sh -c "$2"',
+            "sh",
+            str(cwd),
+            command,
+        ]
 
 
 @dataclass(frozen=True)
@@ -332,6 +358,7 @@ def _execute(
     output_limit: int,
     spill_dir: Path | None = None,
     env: dict[str, str] | None = None,
+    confinement: Confinement | None = None,
 ) -> _Execution:
     """Run one work-spec command through the shell; file-captured, never cut.
 
@@ -348,8 +375,8 @@ def _execute(
     started = time.monotonic()
     with output_path.open("wb") as sink:
         process = subprocess.Popen(
-            command,
-            shell=True,
+            command if confinement is None else confinement.argv(command, cwd),
+            shell=confinement is None,
             env=env,
             cwd=str(cwd),
             stdin=subprocess.DEVNULL,
@@ -427,6 +454,7 @@ def _materialize_tree(
     output_limit: int,
     spill_dir: Path | None = None,
     env: dict[str, str] | None = None,
+    confinement: Confinement | None = None,
 ) -> EnvironmentFailure | None:
     """Clone `ref` at `target` and prepare its environment; None on success.
 
@@ -449,6 +477,7 @@ def _materialize_tree(
         target,
         log_path,
         env=env,
+        confinement=confinement,
         timeout_seconds=timeout_seconds,
         output_limit=output_limit,
         spill_dir=spill_dir,
@@ -475,6 +504,7 @@ def run_checks(
     scratch_root: Path | None = None,
     spill_dir: Path | None = None,
     lease: SuiteLease | None = None,
+    confinement: Confinement | None = None,
 ) -> CheckRunResult:
     """Execute a work spec's Criterion checks against `ref`, one record per AC-N.
 
@@ -486,6 +516,8 @@ def run_checks(
 
     Parallel callers pass the lease from SuiteBudget.run for preparation and
     checks on both trees. Serial callers inherit the ordinary environment.
+    A `confinement` starts environment preparation and every check under its
+    sandbox prefix, from its base environment rather than this process's.
 
     Captured output outlives that scratch tree. Anything larger than
     `output_limit` is copied into `spill_dir` — by default a directory beside
@@ -508,7 +540,11 @@ def run_checks(
     git = GitClient(repo)
     scratch = Path(tempfile.mkdtemp(prefix="ortus-checks-", dir=scratch_root))
     try:
-        env = lease.environment(os.environ, scratch) if lease else None
+        base = os.environ if confinement is None else confinement.env
+        if lease is not None:
+            env: dict[str, str] | None = lease.environment(base, scratch)
+        else:
+            env = None if confinement is None else dict(base)
         clone = scratch / "tree"
         environment = _materialize_tree(
             git,
@@ -516,6 +552,7 @@ def run_checks(
             clone,
             scratch / "environment.log",
             env=env,
+            confinement=confinement,
             sync_command=sync_command,
             timeout_seconds=timeout_seconds,
             output_limit=output_limit,
@@ -560,6 +597,7 @@ def run_checks(
                 base_clone,
                 scratch / "environment.base.log",
                 env=env,
+                confinement=confinement,
                 sync_command=sync_command,
                 timeout_seconds=timeout_seconds,
                 output_limit=output_limit,
@@ -578,6 +616,7 @@ def run_checks(
                 clone,
                 scratch / f"{check.criterion_id}.log",
                 env=env,
+                confinement=confinement,
                 timeout_seconds=timeout_seconds,
                 output_limit=output_limit,
                 spill_dir=spill_dir,
@@ -605,6 +644,7 @@ def run_checks(
                 base_clone,
                 scratch / f"{check.criterion_id}.base.log",
                 env=env,
+                confinement=confinement,
                 timeout_seconds=timeout_seconds,
                 output_limit=output_limit,
                 spill_dir=spill_dir,
