@@ -545,6 +545,38 @@ class RunStore:
         actions = (*current.actions, Action(name, detail))
         return self._update(run, replace(current, phase=_PUBLISHING, actions=actions))
 
+    def replace_publication(
+        self, run: Run, attempt_id: str, detail: str, *, final_oid: str
+    ) -> Run:
+        """Supersede an unpushed publication commit with a rebuilt replacement.
+
+        Only valid after the tracker sync and before any Git receipt, which is
+        the one point where the remote can advance without the commit. The
+        commit receipt becomes ``detail``, which must link the old OID, and an
+        unreceipted Git intent is dropped so confirmation pushes the
+        replacement instead.
+        """
+        current = run.owner(attempt_id).current
+        names = tuple(a.name for a in current.actions)
+        _require(
+            current.phase == _PUBLISHING
+            and names in (_ACTIONS[:4], _ACTIONS[:5])
+            and all(a.receipt is not None for a in current.actions[:4])
+            and (len(names) == 4 or current.actions[4].receipt is None),
+            "no replaceable publication",
+        )
+        _require(
+            bool(re.fullmatch(_OID, final_oid)) and final_oid != current.final_oid,
+            "replacement needs a new commit",
+        )
+        _require(
+            _text(detail) and str(current.final_oid) in detail,
+            "replacement must link the commit it supersedes",
+        )
+        commit = replace(current.actions[2], receipt=detail)
+        actions = (*current.actions[:2], commit, current.actions[3])
+        return self._update(run, replace(current, actions=actions, final_oid=final_oid))
+
     def receipt(
         self,
         run: Run,

@@ -19,6 +19,7 @@ from ortus.core.parallel.conflicts import Edges
 from ortus.core.parallel.events import EventLog
 from ortus.core.parallel.handoff import CandidateReceipt, validate_candidate
 from ortus.core.parallel.private_git import HandoffError
+from ortus.core.parallel.publish import pending_publications
 from ortus.core.parallel.scheduler import Eligibility, Reservations, select_batch
 from ortus.core.parallel.state import Run, StateError, work_revision
 from ortus.core.parallel.worker import WorkerEvent
@@ -136,6 +137,11 @@ class Coordinator:
 
     async def run(self) -> PoolResult:
         self._wake = asyncio.Event()
+        # A durable publication left by an earlier coordinator freezes claims
+        # and integrations exactly as one reported in this run would.
+        for key in pending_publications(self._run()):
+            if key not in self._pending:
+                self._pending.append(key)
         while True:
             self._wake.clear()
             await self._poll()
