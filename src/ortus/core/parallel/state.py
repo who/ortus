@@ -128,6 +128,9 @@ class Run:
     branch: str
     invocation: tuple[str, ...]
     claims: tuple[Claim, ...] = ()
+    #: Rotated by every restart under the lock. A coordinator still holding
+    #: an older snapshot can no longer write, so its late output is inert.
+    coordinator: int = 0
 
     @property
     def unfinished(self) -> bool:
@@ -241,6 +244,10 @@ def _validate(run: Run, root: Path) -> None:
         _text(run.branch) and bool(run.invocation) and all(map(_text, run.invocation)),
         "missing branch or invocation",
     )
+    _require(
+        type(run.coordinator) is int and run.coordinator >= 0,
+        "invalid coordinator epoch",
+    )
     seen: set[str] = set()
     actors: set[str] = set()
     issues: set[str] = set()
@@ -290,6 +297,8 @@ def _validate(run: Run, root: Path) -> None:
 def _encode(run: Run) -> bytes:
     data = asdict(run)
     # Keep digest-only v1 reservations byte-compatible across upgrades.
+    if data["coordinator"] == 0:
+        del data["coordinator"]
     for claim in data["claims"]:
         for attempt in claim["attempts"]:
             for key in ("timeout_seconds", "stop_reason"):
@@ -438,6 +447,14 @@ class RunStore:
                 _VERSION, str(uuid4()), str(self.root.parent.parent), branch, invocation
             )
         )
+
+    def fence(self, run: Run) -> Run:
+        """Rotate the coordinator epoch before a restart touches any attempt.
+
+        Every later write compares against this snapshot, so an earlier
+        coordinator's stale view raises instead of advancing an attempt.
+        """
+        return self._write(replace(run, coordinator=run.coordinator + 1), run)
 
     def _attempt(self, base_oid: str, epoch: int, phase: str) -> Attempt:
         key = str(uuid4())

@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import heapq
 from collections.abc import Awaitable, Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal, Protocol
 
 from ortus.core.parallel.claims import ClaimManager
@@ -20,6 +20,8 @@ from ortus.core.parallel.events import EventLog
 from ortus.core.parallel.handoff import CandidateReceipt, validate_candidate
 from ortus.core.parallel.private_git import HandoffError
 from ortus.core.parallel.publish import pending_publications
+from ortus.core.parallel.recover_publish import RECOVERY_COMMAND
+from ortus.core.parallel.recovery import Restart
 from ortus.core.parallel.scheduler import Eligibility, Reservations, select_batch
 from ortus.core.parallel.state import Run, StateError, work_revision
 from ortus.core.parallel.worker import WorkerEvent
@@ -52,10 +54,25 @@ Park = Callable[[WorkerEvent], object]
 
 @dataclass(frozen=True)
 class PoolResult:
+    #: Issues confirmed by this invocation, never earlier ones in the run.
     confirmed: tuple[str, ...]
     parked: tuple[str, ...]
     pending: tuple[str, ...]
     review: tuple[str, ...]
+    #: Owned work left durably queued for the next run: past the task cap,
+    #: or behind an interrupt or a pending publication.
+    deferred: tuple[str, ...] = ()
+    interrupted: bool = False
+
+    @property
+    def exit_code(self) -> int:
+        return 1 if self.parked or self.pending or self.review else 0
+
+    def report(self) -> str:
+        """Name the recovery command whenever owned work is left unfinished."""
+        if self.interrupted or self.pending or self.deferred:
+            return f"recover with: {RECOVERY_COMMAND}"
+        return ""
 
 
 class Coordinator:
@@ -76,6 +93,7 @@ class Coordinator:
         validate: Validate = validate_candidate,
         interval: float = MAX_INTERVAL,
         park: Park | None = None,
+        recovered: Restart | None = None,
     ):
         if jobs < 1 or tasks < 0:
             raise ValueError("jobs must be positive and tasks nonnegative")
@@ -94,6 +112,10 @@ class Coordinator:
         self.validate = validate
         self.interval = interval
         self.park = park
+        self.recovered = recovered
+        if recovered is not None and recovered.run_id != run_id:
+            raise ValueError("restart belongs to another run")
+        self._baseline: frozenset[str] = frozenset()
         self._running: dict[str, str] = {}  # attempt ID -> issue ID
         self._retries: list[str] = []  # claimed replacement attempts
         self._queue: list[tuple[int, str, str, CandidateReceipt]] = []
@@ -120,12 +142,26 @@ class Coordinator:
         return self.store.load(self.run_id)
 
     def _confirmed(self, run: Run) -> frozenset[str]:
-        # Distinct confirmed issues in this run, never a global close count.
-        return Reservations.from_run(run).confirmed
+        # Distinct issues confirmed by this invocation, never a global close
+        # count. A restart reuses the run, so earlier confirmations are not
+        # charged against this invocation's --tasks cap.
+        return Reservations.from_run(run).confirmed - self._baseline
+
+    def _reservations(self, run: Run) -> Reservations:
+        found = Reservations.from_run(run)
+        return replace(
+            found,
+            confirmed=found.confirmed - self._baseline,
+            retired=found.retired | self._baseline,
+        )
+
+    @property
+    def _capped(self) -> bool:
+        return bool(self.tasks) and len(self._confirmed(self._run())) >= self.tasks
 
     @property
     def _busy(self) -> bool:
-        if self._stopping or self._pending:
+        if self._stopping or self._pending or self._capped:
             # Queued candidates and retries stay durable for the next run. A
             # pending publication halts claims and integrations until recovery.
             return bool(self._running or self._integrating)
@@ -137,11 +173,14 @@ class Coordinator:
 
     async def run(self) -> PoolResult:
         self._wake = asyncio.Event()
+        self._baseline = Reservations.from_run(self._run()).confirmed
         # A durable publication left by an earlier coordinator freezes claims
         # and integrations exactly as one reported in this run would.
         for key in pending_publications(self._run()):
             if key not in self._pending:
                 self._pending.append(key)
+        if self.recovered is not None:
+            self._resume(self.recovered)
         while True:
             self._wake.clear()
             await self._poll()
@@ -159,12 +198,28 @@ class Coordinator:
             except asyncio.TimeoutError:
                 pass
         run = self._run()
+        deferred = {key for _, key, _, _ in self._queue}
+        deferred.update(run.owner(a).issue_id for a in self._retries)
         return PoolResult(
             tuple(sorted(self._confirmed(run))),
             tuple(self._parked),
             tuple(self._pending),
             tuple(self._review),
+            tuple(sorted(deferred)),
+            self._stopping,
         )
+
+    def _resume(self, restart: Restart) -> None:
+        """Owned candidates and retries go ahead of any new claim."""
+        if restart.frozen and restart.publication.issue_id not in self._pending:
+            self._pending.append(restart.publication.issue_id)
+        self._parked.extend(restart.parked)
+        self._review.extend(restart.review)
+        for entry in restart.queued:
+            heapq.heappush(self._queue, entry)
+        for event in restart.handoffs:
+            self._completed(event)
+        self._retries.extend(restart.retries)
 
     async def _poll(self) -> None:
         # Same-tick exits are observed in issue order, so the persisted arrival
@@ -227,6 +282,7 @@ class Coordinator:
             or not self._queue
             or self._stopping
             or self._pending
+            or self._capped
         ):
             return
         _, key, attempt_id, receipt = heapq.heappop(self._queue)
@@ -272,7 +328,7 @@ class Coordinator:
 
     async def _launch_retries(self) -> None:
         # A retry keeps its task slot and waits only for a free worker.
-        while self._retries and len(self._running) < self.jobs:
+        while self._retries and len(self._running) < self.jobs and not self._capped:
             attempt_id = self._retries.pop(0)
             key = self._run().owner(attempt_id).issue_id
             await self._launch(key, attempt_id)
@@ -296,7 +352,7 @@ class Coordinator:
             batch = select_batch(
                 queue,
                 edges,
-                Reservations.from_run(run),
+                self._reservations(run),
                 jobs=self.jobs,
                 tasks=self.tasks,
             )
