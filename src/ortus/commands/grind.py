@@ -81,6 +81,7 @@ from ortus.core.config import (
     resolve_commit_issue_ref,
 )
 from ortus.core.parallel import preflight
+from ortus.core.parallel import run as parallel_run
 from ortus.core.parallel.state import StateError
 from ortus.core.profiles import ProfileError
 from ortus.core.readiness import (
@@ -1688,6 +1689,13 @@ def _announce_wedged_escalation(escalated: tuple[str, int]) -> None:
     )
 
 
+def _parallel_services(
+    repo: Path, bd: BdClient, settings: "parallel_run.Settings"
+) -> "parallel_run.ServiceFactory":
+    """Seam: tests inject controllable workers and tracker at the command boundary."""
+    return parallel_run.production_services(repo, bd, settings)
+
+
 def _log_writer(log_path: Path) -> Callable[[str], None]:
     """Tee-style logger: write a timestamped line to log_path; terminal stays quiet."""
 
@@ -1908,7 +1916,9 @@ def grind(
     try:
         with grind_flock(target, operation="grind", parallel=parallel):
             try:
-                preflight.check_recovery(target, parallel=parallel)
+                if not parallel or dry_run:
+                    # Dry run never recovers; a parallel run recovers itself.
+                    preflight.check_recovery(target, parallel=parallel)
                 if parallel:
                     preflight.check_options(
                         backend=resolved_backend,
@@ -1928,17 +1938,34 @@ def grind(
                             "worker isolation. Parallel dispatch is disabled."
                         )
                         return
-                    output.progress("grind", f"checking parallel startup for {jobs} jobs")
-                    preflight.check_start(
-                        _make_git(target), _make_bd(target), integration_branch,
-                        _make_codegraph(), codegraph_mode,
-                    )
-                    raise preflight.StartupError(
-                        "parallel preflight passed; parallel dispatch is disabled in this release"
+                    bd = _make_bd(target)
+                    result = parallel_run.run_parallel(
+                        target,
+                        jobs=jobs,
+                        tasks=tasks,
+                        branch=integration_branch,
+                        invocation=("ortus", "grind", ".", "--jobs", str(jobs)),
+                        bd=bd,
+                        start=lambda: preflight.check_start(
+                            _make_git(target), bd, integration_branch,
+                            _make_codegraph(), codegraph_mode,
+                        ),
+                        services=_parallel_services(
+                            target,
+                            bd,
+                            parallel_run.Settings(
+                                implement_profile, codegraph_mode, float(worker_timeout)
+                            ),
+                        ),
+                        log_path=_log_path(target),
                     )
             except (OSError, StateError, preflight.StartupError, CodeGraphUnavailable) as exc:
                 output.error(str(exc))
                 raise typer.Exit(code=1) from exc
+            if parallel:
+                if result.exit_code:
+                    raise typer.Exit(code=1)
+                return
 
             try:
                 issue_ref = resolve_commit_issue_ref(config, stealth)

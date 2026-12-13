@@ -143,6 +143,7 @@ The full key reference, per-phase profiles, and the prototype verification bar a
 - [Serving a local model](docs/local-model.md) — the `opencode` backend against a server you run
 - [Configuration](docs/configuration.md) — the full `.ortusrc` reference, profiles, verification bar
 - [The grind loop](docs/grind.md) — readiness gate, how an iteration finishes, state graph, session-close
+- [Parallel grind](docs/parallel-grind.md) — `--jobs`, supported modes and limits, logs, retries, recovery
 - [Authoring work](docs/authoring.md) — `plan`, `interview`, `ingest`, `validate`, `spec`
 - [Command reference](docs/commands.md) — every verb and subcommand with its key flags
 - [Cost and evaluation](docs/cost.md) — per-bead billing buckets and the frozen evaluation set
