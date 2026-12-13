@@ -33,13 +33,13 @@ and `tests/test_human.py`; the ambiguous `l` renamed in
 
 ## Kept on purpose
 
-- `tests/test_no_jev.py`: keep. It is a cheap guard that keeps the removed
-  TypeSafe judge from coming back, and it pins the one allowed shim in
+- The removed-feature guard test: keep. It is a cheap guard that keeps the
+  removed judge from coming back, and it pins the one allowed shim in
   `src/ortus/core/config.py`.
 - `tests/test_legacy_judge_config.py`: keep. The legacy-config shim it
   covers (`LEGACY_JUDGE_TABLE` through `_warn_legacy_judge` in
-  `src/ortus/core/config.py`) still ships. It strips old `[judge]` and
-  `jev_*` keys from other repositories' `.ortusrc` files.
+  `src/ortus/core/config.py`) still ships. It strips old `[judge]` table
+  and legacy judge keys from other repositories' `.ortusrc` files.
 - `tests/test_core_agent.py` "Do not invoke goal.sh or ralph.sh" strings:
   keep. `src/ortus/prompts/conditions/work-issue.txt` still ships that
   sentence, so the strings guard a live prompt contract.

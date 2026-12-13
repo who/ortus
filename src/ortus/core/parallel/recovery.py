@@ -358,9 +358,9 @@ class _Restart:
             return
         if check.status == "lost":
             # Someone else owns it now. Record that and write nothing to bd.
-            phase = "released" if attempt.phase == "releasing" else "parked"
-            self.store.advance(run, attempt_id, phase)
-            if phase == "parked":
+            next_state = "released" if attempt.phase == "releasing" else "parked"
+            self.store.advance(run, attempt_id, next_state)
+            if next_state == "parked":
                 self.parked.append(key)
                 self.reasons[key] = f"ownership lost: {check.reason}"
             return

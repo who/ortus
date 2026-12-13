@@ -148,6 +148,7 @@ The full key reference, per-phase profiles, and the prototype verification bar a
 - [Command reference](docs/commands.md) — every verb and subcommand with its key flags
 - [Cost and evaluation](docs/cost.md) — per-bead billing buckets and the frozen evaluation set
 - [CodeGraph lifecycle](docs/codegraph.md) — the three policies, the index, troubleshooting
+- [Test suite audit](docs/test-audit.md) — which tests were kept or deleted, and why
 - [Runtime prompts](docs/prompts.md) — `ortus prompt list/show/eject` and resolution order
 - [Glossary](docs/glossary.md) — the vocabulary log lines and prompt contracts use
 - [Test gate](docs/testing.md) — changed-path selection, verifier expansion, release smoke

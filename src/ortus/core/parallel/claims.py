@@ -119,8 +119,8 @@ class ClaimManager:
             # Keep the last intent unfinished for inspection or another read.
             return ClaimResult(run, attempt_id, "review", check.reason)
         if check.status == "lost":
-            phase = "unclaimed" if expected == "reserved" else "parked"
-            run = self.store.advance(run, attempt_id, phase)
+            next_state = "unclaimed" if expected == "reserved" else "parked"
+            run = self.store.advance(run, attempt_id, next_state)
             return ClaimResult(run, attempt_id, "refresh", check.reason)
 
         if expected == "reserved":
