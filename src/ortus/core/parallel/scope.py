@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Mapping
 from unicodedata import normalize
@@ -23,6 +23,8 @@ class WorkScope:
     changes: frozenset[str] = frozenset()
     uses: frozenset[str] = frozenset()
     exclusive: frozenset[str] = frozenset()
+    # CodeGraph resolves exact spellings. Equality still compares collision keys.
+    change_spellings: frozenset[str] = field(default=frozenset(), compare=False, repr=False)
 
 
 def collision_key(value: str) -> str:
@@ -108,6 +110,7 @@ def parse_scope(repo: Path, issue: Mapping[str, Any]) -> WorkScope:
             changes=frozenset(map(paths.symbol, raw["changes"])),
             uses=frozenset(map(paths.symbol, raw["uses"])),
             exclusive=frozenset(map(collision_key, raw["exclusive"])),
+            change_spellings=frozenset(raw["changes"]),
         )
     except (KeyError, TypeError, ValueError, OSError, RuntimeError):
         # Incomplete tracker data or an unresolvable path invalidates all keys.
