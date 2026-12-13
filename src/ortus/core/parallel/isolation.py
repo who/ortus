@@ -35,6 +35,16 @@ _PYTHON = "/usr/bin/python3"
 _SOCKET = "/run/ortus/model.sock"
 _Profile = tuple[list[str], dict[str, str]]
 
+# This trusted bootstrap runs before confinement. Only the checked sandbox
+# prefix can be exec'd, and only after the coordinator commits the receipt.
+_GATE = """
+import os, sys
+if os.read(0, 1) != b"G":
+    sys.exit(125)
+os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
+os.execv(sys.argv[1], sys.argv[1:])
+"""
+
 # Load the bridge from the read-only toolchain, never the candidate checkout,
 # venv or user site. The capability travels in the private environment only.
 _BRIDGE = """
@@ -311,6 +321,37 @@ class WorkerSandbox:
         profile = self._profile()
         await self._check(profile)
         return await self._spawn(profile, argv)
+
+    async def start_gated(
+        self, argv: list[str], *, slots: int
+    ) -> subprocess.Popen[bytes]:
+        """Leave the session leader blocked on stdin until its owner releases it."""
+        if not self.relay or not argv or argv[0] != "claude":
+            raise IsolationError("expected a private Claude session")
+        if type(slots) is not int or slots < 1:
+            raise IsolationError("missing worker test budget")
+        prefix, env = self._profile()
+        env.update(
+            PYTEST_XDIST_AUTO_NUM_WORKERS=str(slots),
+            OMP_NUM_THREADS=str(slots),
+            OPENBLAS_NUM_THREADS=str(slots),
+        )
+        await self._check((prefix, env))
+        logs = self.workspace.logs
+        with (
+            (logs / "stdout.jsonl").open("xb") as out,
+            (logs / "stderr.log").open("xb") as err,
+        ):
+            return subprocess.Popen(
+                [sys.executable, "-IS", "-c", _GATE, *prefix, *argv],
+                env=env,
+                cwd=self.workspace.checkout,
+                close_fds=True,
+                start_new_session=True,
+                stdin=subprocess.PIPE,
+                stdout=out,
+                stderr=err,
+            )
 
 
 async def _probe(workspace: AttemptWorkspace) -> None:

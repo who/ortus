@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import stat
@@ -99,6 +100,8 @@ class Attempt:
     final_oid: str | None = None
     checks: tuple[str, ...] = ()
     actions: tuple[Action, ...] = ()
+    timeout_seconds: float | None = None
+    stop_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -180,6 +183,18 @@ def _validate_attempt(a: Attempt, root: Path) -> None:
         "incomplete handoff",
     )
     _require(not has_candidate or has_process, "candidate without process")
+    if a.timeout_seconds is not None:
+        _require(
+            has_process
+            and type(a.timeout_seconds) in (int, float)
+            and 0 <= a.timeout_seconds < math.inf,
+            "invalid worker timeout",
+        )
+    if a.stop_reason is not None:
+        _require(
+            a.phase in {"launching", "running", "parked"} and _text(a.stop_reason),
+            "stopped attempt cannot progress",
+        )
     _require(
         a.tested_oid is None or (has_candidate and bool(a.checks)), "untested candidate"
     )
@@ -276,6 +291,10 @@ def _encode(run: Run) -> bytes:
     data = asdict(run)
     # Keep digest-only v1 reservations byte-compatible across upgrades.
     for claim in data["claims"]:
+        for attempt in claim["attempts"]:
+            for key in ("timeout_seconds", "stop_reason"):
+                if attempt[key] is None:
+                    del attempt[key]
         if claim["spec_json"] is None:
             del claim["spec_json"], claim["scope_json"]
     return _canonical(
@@ -382,6 +401,12 @@ class RunStore:
     def unfinished(self) -> tuple[Run, ...]:
         return tuple(run for run in self.runs() if run.unfinished)
 
+    def load(self, run_id: str) -> Run:
+        """Read the current snapshot without scanning historical runs on each poll."""
+        _require(bool(re.fullmatch(_UUID, run_id)), "invalid run ID")
+        _require(self._directory(), "missing coordinator state")
+        return self._read(self.root / f"{run_id}.json")
+
     def _write(self, run: Run, previous: Run | None = None) -> Run:
         _validate(run, self.root)
         self._directory(create=True)
@@ -459,10 +484,13 @@ class RunStore:
         phase: str,
         *,
         checks: tuple[str, ...] = (),
+        timeout_seconds: float | None = None,
+        stop_reason: str | None = None,
         **evidence: Any,
     ) -> Run:
         """Record a lifecycle transition with only the evidence for that phase."""
         current = run.owner(attempt_id).current
+        _require(not current.stop_reason or phase == "parked", "attempt was stopped")
         _require(
             phase in _NEXT.get(current.phase, set()),
             f"{current.phase} cannot enter {phase}",
@@ -470,6 +498,12 @@ class RunStore:
         _require(
             evidence.keys() == _FIELDS.get(phase, set()), f"wrong evidence for {phase}"
         )
+        if timeout_seconds is not None:
+            _require(phase == "running", "timeout requires a launch receipt")
+            evidence["timeout_seconds"] = timeout_seconds
+        if stop_reason is not None:
+            _require(phase == "parked", "failure requires a parked attempt")
+            evidence["stop_reason"] = stop_reason
         if phase == "prepared":
             _require(bool(checks), "preparation needs fresh check evidence")
         if phase == "preparing":
@@ -478,6 +512,13 @@ class RunStore:
             run,
             replace(current, phase=phase, checks=current.checks + checks, **evidence),
         )
+
+    def checkpoint(self, run: Run, attempt_id: str, reason: str) -> Run:
+        """Fence late output before signalling, retaining unfinished recovery state."""
+        current = run.owner(attempt_id).current
+        _require(current.phase in {"launching", "running"}, "no active worker")
+        _require(current.stop_reason is None and _text(reason), "invalid stop intent")
+        return self._update(run, replace(current, stop_reason=reason))
 
     def retry(
         self, run: Run, attempt_id: str, base_oid: str, *, checks: tuple[str, ...] = ()

@@ -36,6 +36,7 @@ dependencies = [
     "tomli>=2.0.0; python_version < '3.11'",
     "portalocker>=2.0.0",
     "h11>=0.16.0",
+    "psutil>=6.0",
 ]
 
 [project.optional-dependencies]

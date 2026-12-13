@@ -23,6 +23,7 @@ from ortus.core.codegraph import (
 )
 from ortus.core.config import VERIFICATION_FULL
 from ortus.core.parallel.state import Run
+from ortus.core.profiles import AgentProfile, Phase
 from ortus.core.prompts import PARALLEL_WORKER_PROMPT, bundled_prompt_text
 
 MAX_RESULT_BYTES = 1024 * 1024
@@ -170,8 +171,10 @@ class WorkerSpec:
     def result_path(self) -> Path:
         return self.root / "runtime/result.json"
 
-    def prepare(self) -> list[str]:
-        """Install the read-only packet once and return argv for WorkerSandbox.start."""
+    def prepare(self, *, profile: AgentProfile | None = None) -> list[str]:
+        """Install the read-only packet once and return argv for WorkerSandbox."""
+        if profile and (profile.backend != "claude" or profile.phase != Phase.IMPLEMENT):
+            raise ContractError("expected a Claude implementation profile")
         path = self.root / "spec.json"
         runtime = self.result_path.parent
         if runtime.resolve(strict=True) != runtime or os.path.lexists(self.result_path):
@@ -217,7 +220,7 @@ class WorkerSpec:
         # Retain the sandbox relay's bearer authentication. --bare would
         # require an API key. Disable inherited configuration explicitly.
         return [
-            *ClaudeRunner().build_argv(prompt),
+            *ClaudeRunner().build_argv(prompt, profile=profile),
             "--setting-sources",
             "",
             "--settings",
