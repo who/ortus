@@ -45,6 +45,8 @@ class Workers(Protocol):
 Intake = Callable[[Run], tuple[Iterable[Eligibility], Edges]]
 Integrate = Callable[[CandidateReceipt], Awaitable[Outcome]]
 Validate = Callable[[ClaimManager, str, WorkerEvent], "CandidateReceipt | None"]
+#: Route a failed or plan-gap worker exit to review before its slot is reused.
+Park = Callable[[WorkerEvent], object]
 
 
 @dataclass(frozen=True)
@@ -72,6 +74,7 @@ class Coordinator:
         tasks: int,
         validate: Validate = validate_candidate,
         interval: float = MAX_INTERVAL,
+        park: Park | None = None,
     ):
         if jobs < 1 or tasks < 0:
             raise ValueError("jobs must be positive and tasks nonnegative")
@@ -89,6 +92,7 @@ class Coordinator:
         self.tasks = tasks
         self.validate = validate
         self.interval = interval
+        self.park = park
         self._running: dict[str, str] = {}  # attempt ID -> issue ID
         self._retries: list[str] = []  # claimed replacement attempts
         self._queue: list[tuple[int, str, str, CandidateReceipt]] = []
@@ -173,6 +177,8 @@ class Coordinator:
                 self._review.append(key)
             else:
                 self._parked.append(key)
+                if self.park is not None:
+                    self.park(event)
             self.events.emit(
                 "worker-exit",
                 issue=key,
