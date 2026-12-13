@@ -23,7 +23,10 @@ _VERSION = 1
 _UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
 _OID = r"[0-9a-f]{40}(?:[0-9a-f]{24})?"
 _ACTIONS = ("close", "export", "commit", "tracker", "git", "confirmation")
-_TERMINAL = {"unclaimed", "released", "parked", "confirmed", "retried"}
+_RETRIED = "retried"
+_PUBLISHING = "publishing"
+_CONFIRMED = "confirmed"
+_TERMINAL = {"unclaimed", "released", "parked", _CONFIRMED, _RETRIED}
 
 # Reservation is the claim intent. Launch and guarded release also have
 # distinct intent phases. Retry and publication have dedicated operations.
@@ -150,7 +153,7 @@ def _validate_attempt(a: Attempt, root: Path) -> None:
         "invalid base or epoch",
     )
     _require(
-        a.phase in _NEXT or a.phase in _TERMINAL or a.phase == "publishing",
+        a.phase in _NEXT or a.phase in _TERMINAL or a.phase == _PUBLISHING,
         "unknown phase",
     )
     _require(all(map(_text, a.checks)), "invalid check evidence")
@@ -173,15 +176,15 @@ def _validate_attempt(a: Attempt, root: Path) -> None:
     )
     # Parked attempts retain whatever evidence was available at the failure.
     if a.phase != "parked":
-        tested = a.phase in {"prepared", "publishing", "confirmed"}
-        handed_off = tested or a.phase in {"handed_off", "preparing", "retried"}
+        tested = a.phase in {"prepared", _PUBLISHING, _CONFIRMED}
+        handed_off = tested or a.phase in {"handed_off", "preparing", _RETRIED}
         launched = handed_off or a.phase == "running"
         _require(has_process == launched, "invalid process phase")
         _require(has_candidate == handed_off, "invalid handoff phase")
         _require((a.tested_oid is not None) == tested, "invalid preparation phase")
 
     _require(
-        bool(a.actions) == (a.phase in {"publishing", "confirmed"}),
+        bool(a.actions) == (a.phase in {_PUBLISHING, _CONFIRMED}),
         "invalid publication",
     )
     _require(
@@ -200,7 +203,7 @@ def _validate_attempt(a: Attempt, root: Path) -> None:
         "inconsistent commit receipt",
     )
     _require(
-        (received == len(_ACTIONS)) == (a.phase == "confirmed"), "invalid confirmation"
+        (received == len(_ACTIONS)) == (a.phase == _CONFIRMED), "invalid confirmation"
     )
 
 
@@ -244,7 +247,7 @@ def _validate(run: Run, root: Path) -> None:
             )
             seen.add(attempt.attempt_id)
             _require(
-                (attempt.phase == "retried") == (epoch <= claim.retries),
+                (attempt.phase == _RETRIED) == (epoch <= claim.retries),
                 "inconsistent retry history",
             )
 
@@ -458,7 +461,7 @@ class RunStore:
         return self._update(
             run,
             replace(
-                claim.current, phase="retried", checks=claim.current.checks + checks
+                claim.current, phase=_RETRIED, checks=claim.current.checks + checks
             ),
             self._attempt(base_oid, 2, "claimed"),
         )
@@ -466,9 +469,9 @@ class RunStore:
     def intent(self, run: Run, attempt_id: str, name: str, detail: str) -> Run:
         """Record the next publication action. Local-only syncs record a skip receipt."""
         current = run.owner(attempt_id).current
-        _require(current.phase in {"prepared", "publishing"}, "cannot publish")
+        _require(current.phase in {"prepared", _PUBLISHING}, "cannot publish")
         actions = (*current.actions, Action(name, detail))
-        return self._update(run, replace(current, phase="publishing", actions=actions))
+        return self._update(run, replace(current, phase=_PUBLISHING, actions=actions))
 
     def receipt(
         self,
@@ -481,7 +484,7 @@ class RunStore:
     ) -> Run:
         current = run.owner(attempt_id).current
         _require(
-            current.phase == "publishing"
+            current.phase == _PUBLISHING
             and current.actions[-1].name == name
             and current.actions[-1].receipt is None,
             "no matching intent",
@@ -491,7 +494,7 @@ class RunStore:
         )
         _require(_text(detail), "missing receipt")
         actions = (*current.actions[:-1], replace(current.actions[-1], receipt=detail))
-        phase = "confirmed" if name == "confirmation" else "publishing"
+        phase = _CONFIRMED if name == "confirmation" else _PUBLISHING
         return self._update(
             run,
             replace(
