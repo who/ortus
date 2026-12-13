@@ -191,6 +191,14 @@ def _barrier_run(workers, monkeypatch, tmp_path, *, tasks: int):  # noqa: F811
     return rig, budget, coordinator, log, order, runtimes, phases, release
 
 
+def _started_pid(runtime: Path) -> int | None:
+    """The worker's pid once its started file holds one; write_text is not atomic."""
+    try:
+        return int((runtime / "started").read_text())
+    except (FileNotFoundError, ValueError):
+        return None
+
+
 def _admission_barrier(workers, monkeypatch, tmp_path):  # noqa: F811
     rig, budget, coordinator, log, order, runtimes, phases, release = _barrier_run(
         workers, monkeypatch, tmp_path, tasks=0
@@ -199,11 +207,11 @@ def _admission_barrier(workers, monkeypatch, tmp_path):  # noqa: F811
     async def scenario():
         task = asyncio.ensure_future(coordinator.run())
         await _until(lambda: phases() == {"a": "running", "b": "running"})
-        await _until(lambda: all((r / "started").exists() for r in runtimes()))
+        await _until(lambda: all(_started_pid(r) for r in runtimes()))
         await _until(lambda: ("c", "jobs", None) in _waits(log))
         # Both real groups are alive at the barrier together; c is unclaimed.
         for runtime in runtimes():
-            os.kill(int((runtime / "started").read_text()), 0)  # still alive
+            os.kill(_started_pid(runtime), 0)  # still alive
         assert set(phases()) == {"a", "b"} and not task.done()
         assert budget.available == 0
         await _until(lambda: (release(), task.done())[1], 30)

@@ -226,6 +226,11 @@ class WorkerSandbox:
             '(allow sysctl-read (sysctl-name-prefix "hw.") '
             '(sysctl-name-prefix "kern.os") (sysctl-name "kern.argmax") '
             '(sysctl-name "kern.maxfilesperproc") (sysctl-name "kern.usrstack64"))',
+            # libsystem_secinit reads these at startup and aborts when denied.
+            '(allow sysctl-read (sysctl-name "kern.bootargs") '
+            '(sysctl-name "security.mac.lockdown_mode_state"))',
+            # The root directory entry only, never its subpaths.
+            '(allow file-read-data (literal "/"))',
             '(allow file-read* (literal "/dev/null") (literal "/dev/random") (literal "/dev/urandom"))',
             '(allow file-write-data (literal "/dev/null"))',
             f'(allow file-read* (literal "{_seatbelt_literal(self.spec)}"))',

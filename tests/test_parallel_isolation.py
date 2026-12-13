@@ -210,6 +210,14 @@ def test_darwin_profile_developer_dir_tolerates_xcode_select(monkeypatch, failur
     assert isolation._developer_dir() is None
 
 
+def test_darwin_profile_allows_root_literal_and_startup_sysctls(rig, monkeypatch):
+    _, profile = _darwin_profile(rig, monkeypatch)
+    assert profile.count('(allow file-read-data (literal "/"))') == 1
+    for name in ("kern.bootargs", "security.mac.lockdown_mode_state"):
+        assert f'(sysctl-name "{name}")' in profile
+    assert '(subpath "/")' not in profile
+
+
 def test_darwin_profile_denies_broad_and_new_writes(rig, monkeypatch):
     ws, profile = _darwin_profile(rig, monkeypatch)
     lines = profile.splitlines()
