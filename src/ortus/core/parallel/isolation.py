@@ -33,11 +33,11 @@ _MAC = _SYSTEM + (
     "/Library/Developer/CommandLineTools",
     "/Applications/Xcode.app/Contents/Developer",
 )
-# /usr/bin/git, which the canary and workers run, is an xcrun shim: before
-# running the real tool it reads the selected developer directory through this
-# link and maps the dyld shared cache, which macOS 13+ keeps outside
-# /System/Library. The canary's interpreter is never the /usr/bin python3 shim
-# (see _canary_python), so nothing here exists for xcodebuild.
+# /usr/bin/git, which workers still resolve through PATH, is an xcrun shim:
+# before running the real tool it reads the selected developer directory
+# through this link and maps the dyld shared cache, which macOS 13+ keeps
+# outside /System/Library. The canary itself runs neither shim (see
+# _canary_python and _canary_git), so nothing here exists for xcodebuild.
 _XCRUN_SELECTION = ("/private/var/db/xcode_select_link",)
 _XCRUN_DIRS = ("/private/var/select",)
 # xcode-select reads its developer_dir link under the path as named, and
@@ -55,6 +55,8 @@ _MAC_DYLD = (
     "/private/var/db/dyld",
 )
 _PYTHON = "/usr/bin/python3"
+_GIT = "/usr/bin/git"
+_CLT = "/Library/Developer/CommandLineTools"
 # Install prefixes too broad to expose whole: an interpreter found directly
 # under one of these is refused rather than granting the tree.
 _BROAD_PREFIXES = (
@@ -208,6 +210,37 @@ def _canary_python() -> str:
         if os.path.isfile(real) and os.access(real, os.X_OK) and not _shim(real):
             return real
     raise IsolationError("worker isolation requires a non-shim python3")
+
+
+def _canary_git() -> str:
+    """The resolved git binary the canary runs.
+
+    Linux keeps /usr/bin/git. On macOS /usr/bin/git is an xcrun shim that
+    falls back to xcodebuild, so the canary runs the real binary: the Command
+    Line Tools' own, else the selected developer directory's. Neither /usr/bin
+    nor /bin is ever used there.
+    """
+    if sys.platform == "linux":
+        return _GIT
+    developer = _developer_dir()
+    candidates = [os.path.join(_CLT, "usr", "bin", "git")]
+    if developer:
+        candidates.append(os.path.join(developer, "usr", "bin", "git"))
+    for candidate in candidates:
+        real = os.path.realpath(candidate)
+        if (
+            os.path.isfile(real)
+            and os.access(real, os.X_OK)
+            and not _shim(real)
+            and not Path(real).is_relative_to("/bin")
+        ):
+            return real
+    raise IsolationError("worker isolation requires a non-shim git")
+
+
+def _git_core(git: str) -> str:
+    """The git-core helper directory installed beside a resolved git binary."""
+    return str(Path(git).parent.parent / "libexec" / "git-core")
 
 
 def _python_prefix(python: str) -> str:
@@ -372,6 +405,13 @@ class WorkerSandbox:
                 "(allow file-read* file-map-executable "
                 f'({kind} "{_seatbelt_escape(path)}"))'
             )
+        git = _canary_git()
+        # The canary's real git and its own helper directory, never the bundle.
+        for kind, path in (("literal", git), ("subpath", _git_core(git))):
+            rules.append(
+                "(allow file-read* file-map-executable "
+                f'({kind} "{_seatbelt_escape(path)}"))'
+            )
         for directory in _XCRUN_DIRS:
             literal = _seatbelt_literal(Path(directory))
             rules.append(f'(allow file-read* (subpath "{literal}"))')
@@ -487,6 +527,7 @@ class WorkerSandbox:
                 "ipc": endpoint,
                 "model": self.relay is not None,
                 "synthetic": synthetic,
+                "git": _canary_git(),
             }
             if sys.platform == "linux":
                 config["namespaces"] = {

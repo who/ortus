@@ -59,7 +59,8 @@ def main():
         not {"ANTHROPIC_API_KEY", "SSH_AUTH_SOCK", "BEADS_DIR", "GIT_DIR"}
         & os.environ.keys()
     )
-    require(not subprocess.check_output(["/usr/bin/git", "--no-pager", "remote"]))
+    git = config.get("git", "/usr/bin/git")
+    require(not subprocess.check_output([git, "--no-pager", "remote"]))
     if sys.platform == "linux":
         for kind, host in config["namespaces"].items():
             require(os.stat("/proc/self/ns/" + kind).st_ino != host)

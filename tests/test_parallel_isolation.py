@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import shutil
 import socket
@@ -104,6 +105,7 @@ def test_allowlist(rig, monkeypatch):
 
     with monkeypatch.context() as patch:
         patch.setattr(sys, "platform", "darwin")
+        patch.setattr(isolation, "_canary_git", lambda: _GIT)
         args, env = offline._profile()
         profile = args[-1]
         assert "(deny default)" in profile and "network-outbound" not in profile
@@ -142,6 +144,7 @@ _VERSIONED = "/Applications/Xcode_16.2.app/Contents/Developer"
 _CLT = "/Library/Developer/CommandLineTools"
 _PREFIX = "/Users/dev/.local/share/uv/python/cpython-3.12.8-macos-aarch64"
 _INTERPRETER = _PREFIX + "/bin/python3.12"
+_GIT = _CLT + "/usr/bin/git"
 
 
 def _darwin_profile(
@@ -153,10 +156,12 @@ def _darwin_profile(
     key="one",
     python=_INTERPRETER,
     base=_PREFIX,
+    git=_GIT,
 ):
     """Build the macOS profile on any host with a faked toolchain layout."""
     ws = _allocate(rig, key)
     monkeypatch.setattr(isolation, "_canary_python", lambda: python)
+    monkeypatch.setattr(isolation, "_canary_git", lambda: git)
     monkeypatch.setattr(sys, "base_prefix", base)
     links = {_XCODE: _VERSIONED, **(links or {})}
     real_realpath, real_isdir = os.path.realpath, os.path.isdir
@@ -420,11 +425,69 @@ def test_canary_python_runs_the_canary(rig, monkeypatch, tmp_path):
 
     monkeypatch.setattr(WorkerSandbox, "_spawn", fake_spawn)
     monkeypatch.setattr(isolation, "_canary_python", lambda: _INTERPRETER)
+    monkeypatch.setattr(isolation, "_canary_git", lambda: _GIT)
     monkeypatch.setattr(sys, "platform", "darwin")
     with pytest.raises(IsolationError, match="canary"):
         asyncio.run(WorkerSandbox(ws)._check(([], {})))
     assert argv[:3] == [_INTERPRETER, "-IS", "-c"]
     assert "/usr/bin/python3" not in argv
+    assert json.loads(argv[-1])["git"] == _GIT
+
+
+def _gits(monkeypatch, platform, developer, files, links=None):
+    """Fake the git layout _canary_git searches."""
+    links = links or {}
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(isolation, "_developer_dir", lambda: developer)
+    monkeypatch.setattr(
+        isolation.os.path, "realpath", lambda p, **kw: links.get(p, os.fspath(p))
+    )
+    monkeypatch.setattr(isolation.os.path, "isfile", lambda p: os.fspath(p) in files)
+    monkeypatch.setattr(isolation.os, "access", lambda p, mode: os.fspath(p) in files)
+
+
+def test_canary_git_prefers_command_line_tools_on_darwin(monkeypatch):
+    _gits(monkeypatch, "darwin", _XCODE, {_GIT, _XCODE + "/usr/bin/git"})
+    assert isolation._canary_git() == _GIT
+
+
+def test_canary_git_falls_back_to_selected_developer_dir_on_darwin(monkeypatch):
+    real = _VERSIONED + "/usr/bin/git"
+    _gits(monkeypatch, "darwin", _XCODE, {real}, {_XCODE + "/usr/bin/git": real})
+    assert isolation._canary_git() == real
+
+
+@pytest.mark.parametrize("shim", ["/usr/bin/git", "/bin/git"])
+def test_canary_git_never_shim_on_darwin(monkeypatch, shim):
+    _gits(
+        monkeypatch,
+        "darwin",
+        _XCODE,
+        {shim},
+        {_GIT: shim, _XCODE + "/usr/bin/git": shim},
+    )
+    with pytest.raises(IsolationError, match="non-shim git"):
+        isolation._canary_git()
+    _gits(monkeypatch, "darwin", None, set())
+    with pytest.raises(IsolationError, match="non-shim git"):
+        isolation._canary_git()
+
+
+def test_canary_git_keeps_system_git_on_linux(monkeypatch):
+    _gits(monkeypatch, "linux", None, set())
+    assert isolation._canary_git() == "/usr/bin/git"
+
+
+def test_darwin_profile_allows_real_git_narrowly(rig, monkeypatch):
+    git = _VERSIONED + "/usr/bin/git"
+    _, profile = _darwin_profile(rig, monkeypatch, git=git)
+    core = _VERSIONED + "/usr/libexec/git-core"
+    assert f'(allow file-read* file-map-executable (literal "{git}"))' in profile
+    assert f'(allow file-read* file-map-executable (subpath "{core}"))' in profile
+    for line in profile.splitlines():
+        if git in line or core in line:
+            assert "file-write" not in line
+    assert f'(subpath "{_VERSIONED}/usr/bin")' not in profile
 
 
 def test_darwin_profile_denies_bundle_subpaths_with_frameworks(rig, monkeypatch):
