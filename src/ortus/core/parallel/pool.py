@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import asyncio
 import heapq
+import json
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any, Literal, Protocol
 
+from ortus.core.parallel.budget import CpuGate
 from ortus.core.parallel.claims import ClaimManager
 from ortus.core.parallel.conflicts import Edges
 from ortus.core.parallel.events import EventLog
@@ -50,6 +52,8 @@ Integrate = Callable[[CandidateReceipt], Awaitable[Outcome]]
 Validate = Callable[[ClaimManager, str, WorkerEvent], "CandidateReceipt | None"]
 #: Route a failed or plan-gap worker exit to review before its slot is reused.
 Park = Callable[[WorkerEvent], object]
+#: Sample the CPU budget for these issue packets, keyed by issue ID, before a claim.
+Cpu = Callable[[Run, Mapping[str, Mapping[str, Any]]], CpuGate]
 
 
 @dataclass(frozen=True)
@@ -94,6 +98,7 @@ class Coordinator:
         interval: float = MAX_INTERVAL,
         park: Park | None = None,
         recovered: Restart | None = None,
+        cpu: Cpu | None = None,
     ):
         if jobs < 1 or tasks < 0:
             raise ValueError("jobs must be positive and tasks nonnegative")
@@ -113,6 +118,7 @@ class Coordinator:
         self.interval = interval
         self.park = park
         self.recovered = recovered
+        self.cpu = cpu
         if recovered is not None and recovered.run_id != run_id:
             raise ValueError("restart belongs to another run")
         self._baseline: frozenset[str] = frozenset()
@@ -326,11 +332,29 @@ class Coordinator:
             evidence=outcome,
         )
 
+    def _record_wait(self, key: str, reason: str, blocker: str = "") -> None:
+        state = (reason, blocker)
+        if self._waits.get(key) != state:
+            # Record a wait once per reason, not once per tick.
+            self._waits[key] = state
+            self.events.wait(key, None, reason=reason, peer=blocker or None)
+
     async def _launch_retries(self) -> None:
-        # A retry keeps its task slot and waits only for a free worker.
+        # A retry keeps its task slot and waits only for a free worker and,
+        # under a CPU gate, for a grant that needs no poll to free it.
         while self._retries and len(self._running) < self.jobs and not self._capped:
-            attempt_id = self._retries.pop(0)
-            key = self._run().owner(attempt_id).issue_id
+            attempt_id = self._retries[0]
+            run = self._run()
+            claim = run.owner(attempt_id)
+            key = claim.issue_id
+            if self.cpu is not None:
+                packet = json.loads(claim.spec_json) if claim.spec_json else {}
+                gate = self.cpu(run, {key: packet})
+                if key in gate.refused or gate.room < 1:
+                    self._record_wait(key, "cpu")
+                    return
+            self._retries.pop(0)
+            self._waits.pop(key, None)
             await self._launch(key, attempt_id)
 
     async def _admit(self) -> None:
@@ -349,25 +373,23 @@ class Coordinator:
                 for entry in queue
                 if entry.reason == "eligible"
             }
+            # A fresh CPU sample before every claim: never claim work whose
+            # launch would await a grant that only a later poll could free.
+            gate = None if self.cpu is None else self.cpu(run, packets)
             batch = select_batch(
                 queue,
                 edges,
                 self._reservations(run),
                 jobs=self.jobs,
                 tasks=self.tasks,
+                cpu=gate,
             )
             for decision in batch.decisions:
-                state = (decision.reason, decision.blocker)
                 if decision.reason == "dispatch":
                     self._waits.pop(decision.issue_id, None)
-                elif self._waits.get(decision.issue_id) != state:
-                    # Record a wait once per reason, not once per tick.
-                    self._waits[decision.issue_id] = state
-                    self.events.wait(
-                        decision.issue_id,
-                        None,
-                        reason=decision.reason,
-                        peer=decision.blocker or None,
+                else:
+                    self._record_wait(
+                        decision.issue_id, decision.reason, decision.blocker
                     )
             if not batch.dispatch:
                 return

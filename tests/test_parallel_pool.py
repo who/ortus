@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
 
+from ortus.core.parallel.budget import SuiteBudget, worker_ceiling
 from ortus.core.parallel.claims import ClaimManager
 from ortus.core.parallel.contract import Assignment
-from ortus.core.parallel.events import EventLog
+from ortus.core.parallel.events import MARKER, EventLog
 from ortus.core.parallel.handoff import CandidateReceipt
 from ortus.core.parallel.pool import Coordinator
 from ortus.core.parallel.scheduler import Eligibility
+from ortus.core.parallel.scope import WorkScope
 from ortus.core.parallel.state import Run
 from ortus.core.parallel.worker import WorkerEvent
 from tests.parallel_support import ParallelRig
@@ -122,11 +126,13 @@ def pool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         workers = Workers(rig, manager)
         order: list[str] = []
 
-        def make(*, jobs: int, tasks: int, delay: float = 0.0) -> Coordinator:
+        def make(
+            *, jobs: int, tasks: int, delay: float = 0.0, cpu=None, supervisor=None
+        ) -> Coordinator:
             return Coordinator(
                 manager,
                 rig.run_id,
-                workers=workers,
+                workers=supervisor or workers,
                 intake=_intake(rig),
                 integrate=_integrator(rig, workers, order, delay),
                 base_oid=lambda: "a" * 40,
@@ -135,6 +141,7 @@ def pool(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
                 tasks=tasks,
                 validate=_validate,
                 interval=0.01,
+                cpu=cpu,
             )
 
         yield rig, workers, order, make
@@ -231,3 +238,91 @@ def test_arrival(pool) -> None:
     assert order == ["a", "b", "c"]
     arrivals = {c.issue_id: c.current.arrival for c in rig.run.claims}
     assert arrivals["a"] < arrivals["b"]
+
+
+class BudgetWorkers(Workers):
+    """Stand-in workers that hold a real CPU lease from launch to group exit."""
+
+    def __init__(self, base: Workers, budget: SuiteBudget, jobs: int):
+        super().__init__(base.rig, base.manager)
+        self.budget = budget
+        self.slots = worker_ceiling(budget.capacity, jobs)
+        self.leases: dict[str, object] = {}
+        self.granted: list[int] = []
+
+    async def launch(self, attempt_id: str) -> WorkerEvent | None:
+        # Bounded: an admission that awaits an ungrantable share fails fast.
+        lease = await asyncio.wait_for(
+            self.budget.acquire(WorkScope(None), slots=self.slots), 5
+        )
+        self.granted.append(lease.slots)
+        self.leases[attempt_id] = lease
+        return await super().launch(attempt_id)
+
+    def poll(self, attempt_id: str) -> WorkerEvent | None:
+        event = super().poll(attempt_id)
+        if event is not None:
+            self.leases.pop(attempt_id).release()
+        return event
+
+
+def _cpu_pool(pool, monkeypatch, cpus: int, jobs: int):
+    rig, workers, order, make = pool
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _: set(range(cpus)), raising=False)
+    budget = SuiteBudget()
+    assert budget.capacity == cpus
+    fake = BudgetWorkers(workers, budget, jobs)
+
+    def cpu(run, packets):
+        return budget.gate({key: WorkScope(None) for key in packets}, fake.slots)
+
+    return rig, fake, order, make(jobs=jobs, tasks=0, cpu=cpu, supervisor=fake)
+
+
+def test_cpu_parallel(pool, monkeypatch) -> None:
+    rig, fake, order, coordinator = _cpu_pool(pool, monkeypatch, 4, 2)
+    for key in ("a", "b"):
+        rig.tracker.seed(key)
+
+    async def scenario():
+        task = asyncio.ensure_future(coordinator.run())
+        await _until(lambda: len(fake.live) == 2)
+        assert fake.budget.available == 0
+        fake.finish.update({"a", "b"})
+        return await asyncio.wait_for(task, 20)
+
+    result = asyncio.run(scenario())
+    assert result.confirmed == ("a", "b")
+    assert fake.peak == 2 and fake.granted == [2, 2]
+    assert fake.budget.available == 4
+
+
+def test_cpu_serial(pool, monkeypatch, tmp_path: Path) -> None:
+    rig, fake, order, coordinator = _cpu_pool(pool, monkeypatch, 1, 2)
+    for key in ("a", "b"):
+        rig.tracker.seed(key)
+    log = tmp_path / "grind.log"
+
+    def cpu_waits() -> list[str]:
+        if not log.exists():
+            return []
+        rows = [json.loads(line.split(MARKER, 1)[1]) for line in log.read_text().splitlines()]
+        return [r["issue"] for r in rows if r["action"] == "wait" and r["reason"] == "cpu"]
+
+    async def scenario():
+        task = asyncio.ensure_future(coordinator.run())
+        await _until(lambda: fake.started == ["a"] and cpu_waits() == ["b"])
+        # Many ticks pass with b waiting: never claimed without capacity.
+        await asyncio.sleep(0.2)
+        assert fake.started == ["a"] and fake.peak == 1
+        assert [c.issue_id for c in rig.run.claims] == ["a"]
+        assert fake.budget.available == 0
+        fake.finish.update({"a", "b"})
+        return await asyncio.wait_for(task, 20)
+
+    result = asyncio.run(asyncio.wait_for(scenario(), 30))
+    assert result.confirmed == ("a", "b")
+    assert fake.started == ["a", "b"] and fake.peak == 1
+    assert fake.granted == [1, 1]
+    assert cpu_waits() == ["b"]
+    assert fake.budget.available == 1

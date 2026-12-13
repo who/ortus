@@ -8,6 +8,7 @@ from typing import Any, Iterable, Literal, Mapping
 from ortus.core.bd import BdClient
 from ortus.core.checks import missing_check_programs
 from ortus.core.grind_loop import EXCLUDED_LABELS
+from ortus.core.parallel.budget import CpuGate
 from ortus.core.parallel.conflicts import Conflict, Edges
 from ortus.core.parallel.state import Run
 from ortus.core.readiness import validate_issue
@@ -88,7 +89,7 @@ class Reservations:
 @dataclass(frozen=True)
 class Decision:
     issue_id: str
-    reason: Literal["dispatch", "jobs", "tasks", "conflict", "fairness"]
+    reason: Literal["dispatch", "jobs", "tasks", "cpu", "conflict", "fairness"]
     blocker: str = ""
     evidence: tuple[Conflict, ...] = ()
 
@@ -115,9 +116,12 @@ def select_batch(
     *,
     jobs: int,
     tasks: int,
+    cpu: CpuGate | None = None,
 ) -> Batch:
     """Plan against conflict_graph edges covering active and eligible issues.
 
+    ``cpu`` is a fresh budget sample: a candidate within the job and task caps
+    that the budget would not grant right now waits with reason ``cpu``.
     Reserve both slots before claim. Discard the plan and refresh from the run
     and tracker on any event, including a lost claim.
     """
@@ -144,6 +148,9 @@ def select_batch(
             continue
         if len(reservations.workers) + len(selected) >= jobs:
             decisions.append(Decision(key, "jobs"))
+            continue
+        if cpu is not None and (key in cpu.refused or len(selected) >= cpu.room):
+            decisions.append(Decision(key, "cpu"))
             continue
         for peer in owners:
             evidence = edges.get((min(key, peer), max(key, peer)))

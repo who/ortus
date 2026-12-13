@@ -48,7 +48,12 @@ pytest-xdist, drop `-n auto`; the identical selection still runs serially.
 **Parallel grind budgets.** The parallel coordinator shares one `SuiteBudget`
 between implementation workers and integration checks. It counts CPUs in
 the process affinity mask where available, falling back to the host count
-and a minimum of one. Requests wait in arrival order. A worker keeps its
+and a minimum of one. Requests wait in arrival order. Each implementation
+worker launches with a per-worker ceiling of `max(1, capacity // jobs)` slots,
+so `--jobs 2` on four CPUs runs two workers at two slots each. Admission never
+awaits a CPU grant: before every claim the coordinator samples the budget, and
+an issue the budget would not grant at once records a wait with reason `cpu`
+and stays unclaimed until a live worker's lease is released. A worker keeps its
 share until its process group exits, then integration requests a fresh share
 through `SuiteBudget.run` and passes the lease to `run_checks`. Matching
 exclusive names serialize suites. Missing or unreliable scope runs alone.

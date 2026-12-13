@@ -9,6 +9,7 @@ import pytest
 from ortus.core.bd import BdClient
 from ortus.core.codegraph import CodeGraphAdapter, CodeGraphMode
 from ortus.core.git import GitClient
+from ortus.core.parallel.budget import CpuGate
 from ortus.core.parallel.conflicts import Conflict, conflict_graph
 from ortus.core.parallel.scheduler import (
     Decision,
@@ -64,6 +65,45 @@ def test_caps() -> None:
     assert not done.dispatch and not done.waiting
     for phase in ("parked", "unclaimed", "released"):
         assert select_batch(queue, {}, _reservations(phase), jobs=4, tasks=1).dispatch == ("b",)
+
+
+def test_cpu_wait() -> None:
+    queue = [_candidate(key) for key in "abc"]
+    empty = Reservations()
+    plain = select_batch(queue, {}, empty, jobs=2, tasks=0)
+    assert select_batch(queue, {}, empty, jobs=2, tasks=0, cpu=None) == plain
+    assert plain.dispatch == ("a", "b")
+    assert plain.decisions[-1] == Decision("c", "jobs")
+
+    roomy = select_batch(queue, {}, empty, jobs=2, tasks=0, cpu=CpuGate(4))
+    assert roomy == plain
+
+    full = select_batch(queue, {}, empty, jobs=2, tasks=0, cpu=CpuGate(0))
+    assert not full.dispatch and not full.waiting
+    assert full.decisions == (
+        Decision("a", "cpu"), Decision("b", "cpu"), Decision("c", "cpu")
+    )
+    assert full.reservations == empty
+
+    one = select_batch(queue, {}, empty, jobs=2, tasks=0, cpu=CpuGate(1))
+    assert one.dispatch == ("a",)
+    assert one.decisions[1:] == (Decision("b", "cpu"), Decision("c", "cpu"))
+
+    refused = CpuGate(2, frozenset({"a"}))
+    skipped = select_batch(queue, {}, empty, jobs=2, tasks=0, cpu=refused)
+    assert skipped.decisions[0] == Decision("a", "cpu")
+    assert skipped.dispatch == ("b", "c")
+
+    # The task cap still reports first; a live worker still counts toward jobs.
+    live = _reservations("running")
+    capped = select_batch(queue, {}, live, jobs=2, tasks=1, cpu=CpuGate(0))
+    assert capped.decisions == (Decision("b", "tasks"), Decision("c", "tasks"))
+    waiting = select_batch(queue, {}, live, jobs=2, tasks=0, cpu=CpuGate(0))
+    assert waiting.waiting
+    assert waiting.decisions == (Decision("b", "cpu"), Decision("c", "cpu"))
+    beside = select_batch(queue, {}, live, jobs=2, tasks=0, cpu=CpuGate(1))
+    assert beside.dispatch == ("b",)
+    assert beside.decisions[-1] == Decision("c", "jobs")
 
 
 def test_fairness(tmp_path: Path) -> None:

@@ -17,8 +17,10 @@ from ortus.core.codegraph import (
     CodeGraphProbe,
     CodeGraphSync,
 )
+from ortus.core.parallel.budget import worker_ceiling
 from ortus.core.parallel.claims import ClaimManager
 from ortus.core.parallel.isolation import WorkerSandbox
+from ortus.core.parallel.run import Settings, _SupervisedWorkers
 from ortus.core.parallel.scope import WorkScope
 from ortus.core.parallel.transport import RelaySettings
 from ortus.core.parallel.worker import AttemptSupervisor, matches_process
@@ -281,3 +283,53 @@ def test_handshake(workers, tmp_path, monkeypatch, missing):
     assert "CodeGraph required" in event.reason
     assert (bad.runtime / "result.json").is_file()
     assert rig.run.owner(bad.attempt_id).current.phase == "parked"
+
+
+def test_shared_launch(workers):
+    rig, supervisor, _ = workers
+    budget = supervisor.budget
+    assert budget.capacity == 4
+    settings = Settings(
+        AgentProfile("claude", Phase.IMPLEMENT, model="private-model"),
+        CodeGraphMode.OFF,
+        0.0,
+        jobs=2,
+    )
+    slots = _SupervisedWorkers(supervisor, settings).slots
+    assert slots == worker_ceiling(budget.capacity, 2) == 2
+
+    spaces = []
+    for issue in ("left", "right"):
+        rig.tracker.seed(issue)
+        claim = supervisor.claims.claim(
+            rig.run, rig.tracker.show(issue), base_oid="a" * 40
+        )
+        ws = AttemptWorkspace(rig.store, claim.attempt_id)
+        ws.runtime.mkdir(parents=True)
+        ws.checkout.mkdir()
+        ws.logs.mkdir()
+        spaces.append(ws)
+
+    async def both():
+        return await asyncio.wait_for(
+            asyncio.gather(
+                *(
+                    supervisor.launch(
+                        ws.attempt_id,
+                        RelaySettings("private"),
+                        profile=settings.profile,
+                        codegraph=CodeGraphMode.OFF,
+                        slots=slots,
+                        timeout=0,
+                    )
+                    for ws in spaces
+                )
+            ),
+            10,
+        )
+
+    assert asyncio.run(both()) == [None, None]
+    assert budget.available == 0
+    for ws in spaces:
+        assert _until(lambda: supervisor.poll(ws.attempt_id)).outcome == "candidate"
+    assert budget.available == 4

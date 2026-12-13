@@ -1954,7 +1954,10 @@ def grind(
                             target,
                             bd,
                             parallel_run.Settings(
-                                implement_profile, codegraph_mode, float(worker_timeout)
+                                implement_profile,
+                                codegraph_mode,
+                                float(worker_timeout),
+                                jobs,
                             ),
                         ),
                         log_path=_log_path(target),

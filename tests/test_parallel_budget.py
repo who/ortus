@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from ortus.core.checks import run_checks
-from ortus.core.parallel.budget import SuiteBudget
+from ortus.core.parallel.budget import CpuGate, SuiteBudget, worker_ceiling
 from ortus.core.parallel.scope import WorkScope
 from tests.test_core_checks import _packet, _repo
 from tests.test_parallel_supervise import _until, workers  # noqa: F401
@@ -169,3 +169,69 @@ def test_exclusive(monkeypatch, tmp_path):
         assert budget.available == budget.capacity
 
     asyncio.run(exercise())
+
+
+def test_ceiling():
+    assert [worker_ceiling(4, jobs) for jobs in (1, 2, 3, 4, 8)] == [4, 2, 1, 1, 1]
+    assert worker_ceiling(1, 2) == 1
+    with pytest.raises(ValueError):
+        worker_ceiling(4, 0)
+
+
+def test_admissible(monkeypatch):
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _: set(range(4)), raising=False)
+    budget = SuiteBudget()
+    solo = WorkScope("missing")
+    named = WorkScope(None, exclusive=frozenset({"db"}))
+
+    async def verify():
+        with pytest.raises(ValueError):
+            budget.admissible(_SHARED, 0)
+        assert budget.admissible(_SHARED, 2) and budget.admissible(solo, 4)
+        assert not budget.admissible(_SHARED, 5)
+        gate = budget.gate({"a": _SHARED, "s": solo}, 2)
+        assert gate == CpuGate(2, frozenset())
+
+        first = await asyncio.wait_for(budget.acquire(named, slots=2), 2)
+        assert budget.admissible(_SHARED, 2)
+        assert not budget.admissible(solo, 1)
+        assert not budget.admissible(named, 1)
+        assert budget.gate({"a": _SHARED, "s": solo, "n": named}, 2) == CpuGate(
+            1, frozenset({"s", "n"})
+        )
+        # Whatever admissible accepts, acquire grants without a poll.
+        second = await asyncio.wait_for(budget.acquire(_SHARED, slots=2), 2)
+        assert second.slots == 2
+        assert not budget.admissible(_SHARED, 1)
+        assert budget.gate({"a": _SHARED}, 2) == CpuGate(0, frozenset({"a"}))
+
+        # A queued integration request at the FIFO head refuses every worker.
+        queued = asyncio.create_task(budget.acquire(_SHARED))
+        await asyncio.sleep(0)
+        second.release()
+        await asyncio.sleep(0)
+        assert queued.done()
+        integration = queued.result()
+        blocked = asyncio.create_task(budget.acquire(_SHARED))
+        await asyncio.sleep(0)
+        assert not budget.admissible(_SHARED, 1)
+        assert budget.gate({"a": _SHARED}, 1).room == 0
+        integration.release()
+        (await asyncio.wait_for(blocked, 2)).release()
+        first.release()
+        assert budget.available == 4 and budget.admissible(solo, 4)
+
+        alone = await budget.acquire(solo, slots=1)
+        assert not budget.admissible(_SHARED, 1)
+        alone.release()
+
+    asyncio.run(verify())
+
+
+def test_budget_docs():
+    text = (Path(__file__).parents[1] / "docs" / "testing.md").read_text()
+    section = text.split("**Parallel grind budgets.**", 1)[1].split("\n\n", 1)[0]
+    assert "per-worker ceiling" in section
+    assert "`max(1, capacity // jobs)`" in section
+    assert "reason `cpu`" in section
+    assert "until its process group exits" in section

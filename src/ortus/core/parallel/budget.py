@@ -17,6 +17,21 @@ from ortus.core.parallel.scope import WorkScope
 _T = TypeVar("_T")
 
 
+def worker_ceiling(capacity: int, jobs: int) -> int:
+    """Each implementation worker's CPU share, so ``jobs`` workers fit at once."""
+    if jobs < 1:
+        raise ValueError("jobs must be positive")
+    return max(1, capacity // jobs)
+
+
+@dataclass(frozen=True)
+class CpuGate:
+    """How many more workers the budget grants now, and which issues it refuses."""
+
+    room: int
+    refused: frozenset[str] = frozenset()
+
+
 def available_cpus() -> int:
     try:
         return max(1, len(os.sched_getaffinity(0)))
@@ -88,6 +103,27 @@ class SuiteBudget:
     @property
     def available(self) -> int:
         return self.capacity - sum(lease.slots for lease in self._live)
+
+    def admissible(self, scope: WorkScope, slots: int) -> bool:
+        """True only when ``acquire(scope, slots=slots)`` is granted without waiting."""
+        if type(slots) is not int or slots < 1:
+            raise ValueError("expected a positive suite limit")
+        if self._queue or self.available < slots:
+            return False
+        return not any(
+            scope.solo_reason
+            or live.scope.solo_reason
+            or scope.exclusive & live.scope.exclusive
+            for live in self._live
+        )
+
+    def gate(self, scopes: Mapping[str, WorkScope], slots: int) -> CpuGate:
+        """Sample admission for each issue scope at the worker ceiling ``slots``."""
+        room = 0 if self._queue else self.available // slots
+        refused = frozenset(
+            key for key, scope in scopes.items() if not self.admissible(scope, slots)
+        )
+        return CpuGate(room, refused)
 
     async def acquire(
         self, scope: WorkScope, *, slots: int | None = None

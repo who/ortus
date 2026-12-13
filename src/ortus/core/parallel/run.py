@@ -15,7 +15,7 @@ import asyncio
 import json
 import os
 import signal
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -25,7 +25,7 @@ from ortus.core import output
 from ortus.core.bd import BdClient
 from ortus.core.codegraph import CodeGraphAdapter, CodeGraphMode
 from ortus.core.git import GitClient
-from ortus.core.parallel.budget import SuiteBudget
+from ortus.core.parallel.budget import CpuGate, SuiteBudget, worker_ceiling
 from ortus.core.parallel.claims import ClaimManager
 from ortus.core.parallel.conflicts import conflict_graph
 from ortus.core.parallel.events import EventLog
@@ -34,6 +34,7 @@ from ortus.core.parallel.monitor import ChangeMonitor
 from ortus.core.parallel.pool import (
     MAX_INTERVAL,
     Coordinator,
+    Cpu,
     Intake,
     Integrate,
     Outcome,
@@ -85,6 +86,8 @@ class Services:
     interval: float = MAX_INTERVAL
     #: Release per-run resources such as model relays, inside the loop.
     close: Callable[[], Any] | None = None
+    #: CPU admission gate sampled before every claim; None admits on caps alone.
+    cpu: Cpu | None = None
 
 
 #: Build services for ``run_id``. Called once, after the run is chosen.
@@ -240,6 +243,7 @@ def run_parallel(
         interval=bound.interval,
         park=bound.park,
         recovered=restart,
+        cpu=bound.cpu,
     )
     pool = asyncio.run(_drive(coordinator, bound))
     result = ParallelOutcome.combine(run.run_id, restart, pool)
@@ -284,6 +288,8 @@ class Settings:
     profile: Any
     codegraph: CodeGraphMode
     worker_timeout: float
+    #: Concurrent workers; each launches with ``worker_ceiling`` CPU slots.
+    jobs: int = 1
 
 
 class _SupervisedWorkers:
@@ -292,6 +298,7 @@ class _SupervisedWorkers:
     def __init__(self, supervisor: AttemptSupervisor, settings: Settings):
         self.supervisor = supervisor
         self.settings = settings
+        self.slots = worker_ceiling(supervisor.budget.capacity, settings.jobs)
         self._relays: dict[str, AsyncExitStack] = {}
         self._closing: set[asyncio.Task[None]] = set()
 
@@ -305,6 +312,7 @@ class _SupervisedWorkers:
                 relay,
                 profile=self.settings.profile,
                 codegraph=self.settings.codegraph,
+                slots=self.slots,
                 timeout=self.settings.worker_timeout,
                 retry=retry_input(run, attempt_id),
             )
@@ -389,6 +397,10 @@ def production_services(
             )
             return queue, edges
 
+        def cpu(run: Run, packets: Mapping[str, Mapping[str, Any]]) -> CpuGate:
+            scopes = {key: parse_scope(repo, packet) for key, packet in packets.items()}
+            return budget.gate(scopes, workers.slots)
+
         def check(prepared: PreparedCandidate, lease: Any) -> CombinedVerification:
             probe = adapter.probe(prepared.checkout, settings.codegraph)
             return verify_combined(
@@ -459,6 +471,7 @@ def production_services(
             recheck=recheck,
             park=lambda event: park_worker_exit(claims, run_id, event),
             close=workers.close,
+            cpu=cpu,
         )
 
     return build
