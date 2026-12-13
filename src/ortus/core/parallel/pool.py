@@ -124,8 +124,9 @@ class Coordinator:
 
     @property
     def _busy(self) -> bool:
-        if self._stopping:
-            # Queued candidates and retries stay durable for the next run.
+        if self._stopping or self._pending:
+            # Queued candidates and retries stay durable for the next run. A
+            # pending publication halts claims and integrations until recovery.
             return bool(self._running or self._integrating)
         return bool(
             self._running or self._retries or self._queue or self._integrating
@@ -140,7 +141,7 @@ class Coordinator:
             await self._poll()
             await self._finish_integration()
             self._start_integration()
-            if not self._stopping and self._integrating is None:
+            if not (self._stopping or self._pending) and self._integrating is None:
                 await self._launch_retries()
                 await self._admit()
             if not self._busy:
@@ -215,7 +216,12 @@ class Coordinator:
         )
 
     def _start_integration(self) -> None:
-        if self._integrating is not None or not self._queue or self._stopping:
+        if (
+            self._integrating is not None
+            or not self._queue
+            or self._stopping
+            or self._pending
+        ):
             return
         _, key, attempt_id, receipt = heapq.heappop(self._queue)
         self._current = (key, attempt_id)
