@@ -347,6 +347,7 @@ class RunStore:
     """One atomic file per run, including all claims and superseded attempts."""
 
     def __init__(self, repo: Path):
+        self.repo = repo.resolve()
         common = GitClient(repo).common_dir()
         if common is None:
             raise StateError(f"cannot resolve Git common directory for {repo}")

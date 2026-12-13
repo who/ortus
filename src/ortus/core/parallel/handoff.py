@@ -5,9 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import shutil
-import stat
 import subprocess
 import tempfile
 from dataclasses import asdict, dataclass
@@ -16,13 +14,11 @@ from pathlib import Path
 from ortus.core.checks import parse_criterion_checks
 from ortus.core.parallel.claims import ClaimManager
 from ortus.core.parallel.contract import Assignment, WorkerResult
+from ortus.core.parallel.monitor import observe_changes
+from ortus.core.parallel.private_git import HandoffError, _git, _ingest, _regular, _require
 from ortus.core.parallel.state import Run, StateError, _canonical, _sync_directory
 from ortus.core.parallel.worker import WorkerEvent
 from ortus.core.parallel.workspace import AttemptWorkspace
-
-
-class HandoffError(ValueError):
-    """Leave the private workspace and journal intact for inspection."""
 
 
 @dataclass(frozen=True)
@@ -32,11 +28,6 @@ class CandidateReceipt:
     arrival: int
     evidence_sha256: str
     patch_sha256: str
-
-
-def _require(condition: bool, message: str) -> None:
-    if not condition:
-        raise HandoffError(message)
 
 
 def _packet(run: Run, event: WorkerEvent) -> WorkerResult:
@@ -69,86 +60,6 @@ def _packet(run: Run, event: WorkerEvent) -> WorkerResult:
         attempt.checks == (result.digest(),), "packet differs from supervisor evidence"
     )
     return result
-
-
-def _regular(path: Path) -> Path:
-    info = path.lstat()
-    _require(
-        stat.S_ISREG(info.st_mode)
-        and info.st_nlink == 1
-        and path.resolve(strict=True) == path,
-        "unsafe private Git file",
-    )
-    return path
-
-
-def _branch(source: Path, ref: str, oid: str) -> None:
-    _require(not os.path.lexists(source / "commondir"), "redirected private repository")
-    head = _regular(source / "HEAD").read_bytes()
-    _require(head == f"ref: {ref}\n".encode(), "wrong private HEAD")
-    loose = source / ref
-    if os.path.lexists(loose):
-        _require(
-            _regular(loose).read_bytes() == f"{oid}\n".encode(), "wrong branch tip"
-        )
-    else:
-        packed = _regular(source / "packed-refs").read_bytes().splitlines()
-        rows = [row for row in packed if row.endswith(b" " + ref.encode())]
-        _require(rows == [f"{oid} {ref}".encode()], "wrong packed branch tip")
-
-
-def _git(repo: Path, *args: str, worktree: Path | None = None) -> bytes:
-    # Never discover a repository in the checkout or inherit worker/global
-    # configuration, object replacements, alternates, hooks or filter drivers.
-    command = ["git", "--git-dir=.", "-c", "core.hooksPath=/dev/null"]
-    if worktree:
-        command.append(f"--work-tree={worktree}")
-    process = subprocess.run(
-        [*command, *args],
-        cwd=repo,
-        env={
-            "PATH": os.defpath,
-            "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_CONFIG_GLOBAL": os.devnull,
-            "GIT_ATTR_NOSYSTEM": "1",
-            "GIT_NO_REPLACE_OBJECTS": "1",
-            "GIT_ALLOW_PROTOCOL": "",
-        },
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        timeout=120,
-    )
-    # Status can otherwise succeed after warning it could not read a directory.
-    _require(
-        process.returncode == 0 and not (worktree and process.stderr),
-        f"private Git {args[0]} failed",
-    )
-    return process.stdout
-
-
-def _ingest(repo: Path, source: Path, ref: str, oid: str) -> None:
-    """Import only object data. Even a local fetch would run upload-pack in source."""
-    _branch(source, ref, oid)
-    fmt = "sha1" if len(oid) == 40 else "sha256"
-    _git(repo, "init", "--bare", "--template=", f"--object-format={fmt}")
-    objects = source / "objects"
-    _require(objects.resolve(strict=True) == objects, "linked object store")
-    for directory in objects.iterdir():
-        if directory.name == "pack":
-            pattern = rf"pack-[0-9a-f]{{{len(oid)}}}\.(pack|idx)"
-        elif re.fullmatch("[0-9a-f]{2}", directory.name):
-            pattern = rf"[0-9a-f]{{{len(oid) - 2}}}"
-        else:
-            continue
-        _require(directory.resolve(strict=True) == directory, "linked object directory")
-        dest = repo / "objects" / directory.name
-        dest.mkdir(exist_ok=True)
-        for path in directory.iterdir():
-            if re.fullmatch(pattern, path.name):
-                shutil.copyfile(_regular(path), dest / path.name)
-    _git(repo, "update-ref", ref, oid)
-    _git(repo, "symbolic-ref", "HEAD", ref)
-    _git(repo, "fsck", "--full", "--no-reflogs", "--no-dangling")
 
 
 def _clean(repo: Path, checkout: Path) -> None:
@@ -265,6 +176,8 @@ def validate_candidate(
             repo = stage / "candidate.git"
             repo.mkdir(parents=True, mode=0o700)
             _ingest(repo, ws.checkout / ".git", f"refs/heads/{ws.branch}", oid)
+            observation = observe_changes(ws, attempt, snapshot=repo)
+            observation.require_safe()
             _clean(repo, ws.checkout)
             patch = _patch(repo, result)
             receipt = CandidateReceipt(
