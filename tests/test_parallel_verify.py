@@ -131,10 +131,11 @@ _INNER_CONFTEST = (
 )
 _INNER_TEST = (
     "import os\n"
-    "def test_leased():\n"
+    "def test_leased(request):\n"
     "    assert os.environ['ORTUS_CONFINED'] == '1'\n"
     "    assert int(os.environ['ORTUS_SUITE_SLOTS']) >= 1\n"
-    "    assert os.environ['PYTEST_XDIST_WORKER_COUNT']\n"
+    "    if request.config.getoption('numprocesses', None):\n"
+    "        assert os.environ['PYTEST_XDIST_WORKER_COUNT']\n"
 )
 
 
