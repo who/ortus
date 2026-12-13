@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import Mock, call
 
 import pytest
+from rich.text import Text
 from typer.testing import CliRunner
 
 from ortus.cli import app
@@ -49,6 +50,11 @@ def invoke(repo: Path, *args: str):
     return CliRunner().invoke(app, ["grind", str(repo), *args], catch_exceptions=False)
 
 
+def _diagnostic_text(output: str) -> str:
+    """Remove terminal styling before folding wrapped lines into spaces."""
+    return " ".join(Text.from_ansi(output).plain.split())
+
+
 @pytest.mark.parametrize(("args", "status", "diagnostic"), [
     (["--jobs", "0"], 2, "--jobs"),
     (["--jobs", "-1"], 2, "--jobs"),
@@ -70,7 +76,7 @@ def invoke(repo: Path, *args: str):
 def test_jobs(rig, tracker, args, status, diagnostic):
     result = invoke(rig.repo, *args)
     assert result.exit_code == status, result.output
-    assert diagnostic in " ".join(result.output.split()), result.output
+    assert diagnostic in _diagnostic_text(result.output), result.output
     assert not tracker.method_calls
 
 
@@ -152,7 +158,7 @@ def test_unsafe_start(rig, tracker, monkeypatch, case, diagnostic):
         mode = "required" if case == "graph" else "off"
         result = invoke(repo, "--jobs", "2", "--codegraph", mode)
     assert result.exit_code == 1, result.output
-    assert diagnostic in " ".join(result.output.split()), result.output
+    assert diagnostic in _diagnostic_text(result.output), result.output
     assert snapshot() == before
     if case not in ("guards", "graph", "isolation"):
         assert not tracker.method_calls
@@ -166,7 +172,7 @@ def test_pending_serial(rig, tracker, args, preview):
     before = rig.run
     result = invoke(rig.repo, *args, *preview, "--codegraph", "required")
     assert result.exit_code == 1
-    assert "ortus grind . --jobs 2" in result.output
+    assert "ortus grind . --jobs 2" in _diagnostic_text(result.output), result.output
     assert rig.run == before
     assert not tracker.method_calls
 
@@ -180,7 +186,7 @@ def test_disabled(rig, tracker, monkeypatch, local_only):
     before = rig.store.runs()
     result = invoke(rig.repo, "--jobs", "4", "--tasks", "1", "--codegraph", "off")
     assert result.exit_code == 1
-    assert "parallel dispatch is disabled" in " ".join(result.output.split())
+    assert "parallel dispatch is disabled" in _diagnostic_text(result.output), result.output
     tracker.require_parallel_guards.assert_called_once_with()
     isolation.assert_called_once_with(rig.repo)
     assert rig.store.runs() == before
