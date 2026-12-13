@@ -623,16 +623,19 @@ class BdClient:
         return ""
 
     def list_ready(
-        self, *, exclude_labels: tuple[str, ...] = ()
+        self, *, exclude_labels: tuple[str, ...] = (), unlimited: bool = False
     ) -> list[dict[str, Any]]:
         """`bd ready --json` → ready issues, ordered by priority.
 
         ``exclude_labels`` maps to repeated ``--exclude-label`` flags so the
         grind harness can drop human-escalated issues (mirrors
         :meth:`count_by_status`/:meth:`in_progress_ids`) before selecting the
-        next issue to claim.
+        next issue to claim. Only callers scheduling across the whole queue
+        opt out of the tracker's default page size.
         """
         args = ["ready"]
+        if unlimited:
+            args.extend(["--limit", "0"])
         for label in exclude_labels:
             args.extend(["--exclude-label", label])
         args.append("--json")
