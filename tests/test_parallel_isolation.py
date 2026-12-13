@@ -251,6 +251,51 @@ def test_darwin_profile_info_plist_absent_outside_xcode(rig, monkeypatch, develo
     assert isolation._xcode_info_plists() == []
 
 
+_FRAMEWORKS = tuple(
+    f"{bundle}/Contents/{name}"
+    for bundle in ("/Applications/Xcode.app", "/Applications/Xcode_16.2.app")
+    for name in ("SharedFrameworks", "SystemFrameworks")
+)
+
+
+def test_darwin_profile_allows_xcode_shared_frameworks(rig, monkeypatch):
+    _, profile = _darwin_profile(rig, monkeypatch, dirs=_FRAMEWORKS)
+    for bundle in ("/Applications/Xcode.app", "/Applications/Xcode_16.2.app"):
+        shared = f"{bundle}/Contents/SharedFrameworks"
+        system = f"{bundle}/Contents/SystemFrameworks"
+        rule = f'(allow file-read* file-map-executable (subpath "{shared}"))'
+        assert profile.count(rule) == 1
+        assert profile.count(f'(allow file-read* (subpath "{system}"))') == 1
+        assert f'file-map-executable (subpath "{system}")' not in profile
+
+
+@pytest.mark.parametrize("developer", [_CLT, "/opt/Developer", None, _XCODE])
+def test_darwin_profile_shared_frameworks_absent(rig, monkeypatch, developer):
+    _, profile = _darwin_profile(
+        rig, monkeypatch, developer=developer, dirs=(_CLT, "/opt/Developer")
+    )
+    assert "SharedFrameworks" not in profile
+    assert "SystemFrameworks" not in profile
+
+
+def test_darwin_profile_denies_bundle_subpaths_with_frameworks(rig, monkeypatch):
+    _, profile = _darwin_profile(rig, monkeypatch, dirs=_FRAMEWORKS)
+    lines = profile.splitlines()
+    assert lines[:2] == ["(version 1)", "(deny default)"]
+    assert "(allow default)" not in profile
+    for path in (
+        "/Applications",
+        "/Applications/Xcode.app",
+        "/Applications/Xcode.app/Contents",
+        "/Applications/Xcode_16.2.app",
+        "/Applications/Xcode_16.2.app/Contents",
+    ):
+        assert f'(subpath "{path}")' not in profile
+    for line in lines:
+        if "Frameworks" in line:
+            assert "file-write" not in line
+
+
 def test_darwin_profile_allows_root_literal_and_startup_sysctls(rig, monkeypatch):
     _, profile = _darwin_profile(rig, monkeypatch)
     assert profile.count('(allow file-read-data (literal "/"))') == 1

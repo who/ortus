@@ -133,17 +133,16 @@ def _mac_toolchain() -> list[str]:
     ]
 
 
-def _xcode_info_plists() -> list[str]:
-    """The selected Xcode bundle's Contents/Info.plist, as named and resolved.
+def _xcode_contents() -> list[Path]:
+    """The selected Xcode bundle's Contents directory, as named and resolved.
 
-    The xcrun shim stats this file beside the developer directory before it
-    runs a tool. Command Line Tools, a missing developer directory, or one
-    outside an .app bundle yield nothing.
+    Command Line Tools, a missing developer directory, or one outside an .app
+    bundle yield nothing.
     """
     developer = _developer_dir()
     if not developer or not os.path.isdir(os.path.realpath(developer)):
         return []
-    plists: list[str] = []
+    found: list[Path] = []
     for spelling in (developer, os.path.realpath(developer)):
         path = Path(spelling)
         contents = path.parent
@@ -151,11 +150,32 @@ def _xcode_info_plists() -> list[str]:
             path.name == "Developer"
             and contents.name == "Contents"
             and contents.parent.suffix == ".app"
+            and contents not in found
         ):
-            plist = str(contents / "Info.plist")
-            if plist not in plists:
-                plists.append(plist)
-    return plists
+            found.append(contents)
+    return found
+
+
+def _xcode_info_plists() -> list[str]:
+    """The selected Xcode bundle's Contents/Info.plist, as named and resolved.
+
+    The xcrun shim stats this file beside the developer directory before it
+    runs a tool.
+    """
+    return [str(contents / "Info.plist") for contents in _xcode_contents()]
+
+
+def _xcode_frameworks(name: str) -> list[str]:
+    """Existing Contents/<name> beside the selected developer directory.
+
+    xcodebuild links against SharedFrameworks and lists SystemFrameworks, both
+    siblings of Contents/Developer rather than inside it.
+    """
+    return [
+        str(contents / name)
+        for contents in _xcode_contents()
+        if os.path.isdir(contents / name)
+    ]
 
 
 def _binary(name: str) -> Path:
@@ -294,6 +314,15 @@ class WorkerSandbox:
             # The bundle's Info.plist metadata only, never the bundle itself.
             rules.append(
                 f'(allow file-read-metadata (literal "{_seatbelt_escape(plist)}"))'
+            )
+        for directory in _xcode_frameworks("SharedFrameworks"):
+            rules.append(
+                "(allow file-read* file-map-executable "
+                f'(subpath "{_seatbelt_escape(directory)}"))'
+            )
+        for directory in _xcode_frameworks("SystemFrameworks"):
+            rules.append(
+                f'(allow file-read* (subpath "{_seatbelt_escape(directory)}"))'
             )
         for directory in _XCRUN_DIRS:
             literal = _seatbelt_literal(Path(directory))
