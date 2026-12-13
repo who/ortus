@@ -204,6 +204,60 @@ def test_silent_required_worker_fails_handshake_even_if_closed(
     assert f"worker closed {issue_id}" not in log
 
 
+class _CreditsExhaustedRunner:
+    """A worker that fails before running any tool, as an out-of-credits Codex turn."""
+
+    extra_env: dict[str, str] = {}
+
+    def run(self, prompt: str, **kwargs: object) -> int:
+        log_path = kwargs.get("log_path")
+        if isinstance(log_path, Path):
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            "type": "turn.failed",
+                            "error": {
+                                "message": "Your workspace is out of credits "
+                                "(insufficient_quota)"
+                            },
+                        }
+                    )
+                    + "\n"
+                )
+        return 1
+
+
+@pytest.fixture
+def credits_repo(tmp_path: Path) -> tuple[Path, str]:
+    """The workspace whose worker fails before any tool runs."""
+    return _claimable(tmp_path, "credits-exhausted", "fail before any tool")
+
+
+@pytest.mark.slow
+@pytest.mark.codegraph_default
+def test_failed_window_is_not_masked_by_codegraph_error(
+    credits_repo: tuple[Path, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed window reports its own failure, not CodeGraphUnavailable."""
+    repo, _ = credits_repo
+    _fake_sandbox(monkeypatch)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "fake-home"))
+    monkeypatch.setattr(
+        grind_mod, "_make_runner", lambda *a, **k: _CreditsExhaustedRunner()
+    )
+    monkeypatch.setattr(grind_mod, "_make_codegraph", lambda: _AvailableCodeGraph())
+    result = runner.invoke(
+        app, ["grind", str(repo), "--tasks", "1", "--idle-sleep", "0"]
+    )
+    combined = result.stdout + result.stderr
+    assert "no CodeGraph MCP" not in combined
+    log = _grind_log(repo)
+    assert "handshake check skipped" in log
+    assert "worker failure class=provider_api" in log
+
+
 def test_codex_no_longer_launches_handshake_agent(
     codex_repo: tuple[Path, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

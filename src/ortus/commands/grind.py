@@ -3044,11 +3044,22 @@ def grind(
                         f"queries={len(implementation_summary.events)} "
                         f"fallbacks={implementation_summary.fallbacks or 'none'}"
                     )
-                    try:
-                        require_handshake(implementation_summary)
-                    except CodeGraphUnavailable as exc:
-                        output.error(str(exc))
-                        raise typer.Exit(code=1)
+                    # A window that already failed is reported as that
+                    # failure; a missing handshake would only mask it.
+                    if window_failure is None:
+                        try:
+                            require_handshake(implementation_summary)
+                        except CodeGraphUnavailable as exc:
+                            output.error(str(exc))
+                            raise typer.Exit(code=1)
+                    else:
+                        skipped = (
+                            f"iter {iters_run}: CodeGraph handshake check skipped, "
+                            "worker window failed "
+                            f"({window_failure.failure.value}): {window_failure.detail}"
+                        )
+                        write_log(skipped)
+                        output.warn(skipped)
 
                 # f2he.2: the iteration result is observable bd status only.
                 # Do not re-run tests, do not require Claims v1, do not

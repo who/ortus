@@ -311,6 +311,88 @@ def test_unavailable_and_negative_required_handshake(tmp_path: Path) -> None:
         require_handshake(required)
 
 
+def _claude_init(servers: list[dict[str, str]]) -> str:
+    return json.dumps(
+        {
+            "type": "system",
+            "subtype": "init",
+            "session_id": "s1",
+            "tools": ["Bash", "mcp__codegraph__codegraph_explore"],
+            "mcp_servers": servers,
+        }
+    )
+
+
+def _required_summary(path: Path, *lines: str) -> CodeGraphSummary:
+    path.write_text("".join(line + "\n" for line in lines))
+    return parse_transcript(
+        path,
+        phase=CodeGraphPhase.IMPLEMENTATION,
+        probe=_available(CodeGraphMode.REQUIRED),
+    )
+
+
+def test_claude_init_connected_is_a_handshake(tmp_path: Path) -> None:
+    for name in ("codegraph", "CodeGraph"):
+        summary = _required_summary(
+            tmp_path / f"{name}.jsonl",
+            _claude_init(
+                [
+                    {"name": "cloudflare", "status": "needs-auth"},
+                    {"name": name, "status": "connected"},
+                ]
+            ),
+            '{"type":"result","subtype":"success"}',
+        )
+        assert summary.events == []
+        assert summary.init_connected
+        assert summary.capability_observed
+        assert summary.handshake_observed
+        assert "agent MCP capability handshake not observed" not in summary.fallbacks
+        require_handshake(summary)
+
+
+def test_claude_init_not_connected_still_fails_handshake(tmp_path: Path) -> None:
+    variants = {
+        status: [{"name": "codegraph", "status": status}]
+        for status in ("failed", "needs-auth", "pending")
+    }
+    variants["absent"] = [{"name": "railway", "status": "connected"}]
+    for label, servers in variants.items():
+        summary = _required_summary(tmp_path / f"{label}.jsonl", _claude_init(servers))
+        assert not summary.init_connected
+        assert not summary.handshake_observed
+        assert "agent MCP capability handshake not observed" in summary.fallbacks
+        with pytest.raises(CodeGraphUnavailable):
+            require_handshake(summary)
+
+    failed = _required_summary(
+        tmp_path / "failed-call.jsonl",
+        _claude_init([{"name": "codegraph", "status": "connected"}]),
+        '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"cg1",'
+        '"name":"mcp__codegraph__codegraph_node","input":{"symbol":"x"}}]}}',
+        '{"type":"user","message":{"content":[{"type":"tool_result",'
+        '"tool_use_id":"cg1","is_error":true,"content":"boom"}]}}',
+    )
+    assert failed.init_connected
+    assert not failed.handshake_observed
+    assert "agent CodeGraph queries all failed" in failed.fallbacks
+    with pytest.raises(CodeGraphUnavailable):
+        require_handshake(failed)
+
+    empty = _required_summary(
+        tmp_path / "empty-call.jsonl",
+        _claude_init([{"name": "codegraph", "status": "connected"}]),
+        '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"cg1",'
+        '"name":"mcp__codegraph__codegraph_explore","input":{"query":"x"}}]}}',
+        '{"type":"user","message":{"content":[{"type":"tool_result",'
+        '"tool_use_id":"cg1","content":"No relevant code found"}]}}',
+    )
+    assert not empty.handshake_observed
+    with pytest.raises(CodeGraphUnavailable, match="empty"):
+        require_handshake(empty)
+
+
 _FAKE_MCP = """#!/usr/bin/env python3
 import json
 import sys

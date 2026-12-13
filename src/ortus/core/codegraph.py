@@ -230,10 +230,12 @@ class CodeGraphSummary:
     impacted_callers: list[str] = field(default_factory=list)
     out_of_scope_callers: list[str] = field(default_factory=list)
     unresolved_references: list[str] = field(default_factory=list)
+    #: The window's Claude init event listed a connected codegraph MCP server.
+    init_connected: bool = False
 
     @property
     def capability_observed(self) -> bool:
-        return any(event.success for event in self.events)
+        return self.init_connected or any(event.success for event in self.events)
 
     @property
     def handshake_observed(self) -> bool:
@@ -241,8 +243,13 @@ class CodeGraphSummary:
 
         A successful call whose result could not be seen (`hit` is None, as
         when agy saved the result outside its stream) is not a known miss, so
-        it satisfies the handshake; only known misses leave it unmet.
+        it satisfies the handshake; only known misses leave it unmet. A Claude
+        init event reporting the codegraph server connected also satisfies it,
+        but only when the window made no CodeGraph call at all: once calls
+        exist, their results decide.
         """
+        if not self.events:
+            return self.init_connected
         return any(event.success and event.hit is not False for event in self.events)
 
     def report(self) -> str:
@@ -748,6 +755,8 @@ def parse_transcript(
                 obj = json.loads(raw)
             except (UnicodeDecodeError, json.JSONDecodeError):
                 continue
+            if _claude_init_connected(obj):
+                summary.init_connected = True
             for tool_id, name, arguments, result, error in _tool_records(
                 obj, agy_brain_root
             ):
@@ -793,10 +802,35 @@ def parse_transcript(
             if len(summary.events) >= MAX_EVENTS:
                 break
     if not summary.events:
-        summary.fallbacks.append("agent MCP capability handshake not observed")
-    elif not summary.capability_observed:
+        if not summary.init_connected:
+            summary.fallbacks.append("agent MCP capability handshake not observed")
+    elif not any(event.success for event in summary.events):
         summary.fallbacks.append("agent CodeGraph queries all failed")
     return summary
+
+
+def _claude_init_connected(obj: object) -> bool:
+    """Whether a Claude stream-json init event reports codegraph connected.
+
+    Only a server entry whose name contains "codegraph" and whose status is
+    "connected" counts; a listed tool alone, or a server that failed, needs
+    auth or is still pending, does not.
+    """
+    if not isinstance(obj, dict):
+        return False
+    if obj.get("type") != "system" or obj.get("subtype") != "init":
+        return False
+    servers = obj.get("mcp_servers")
+    if not isinstance(servers, list):
+        return False
+    for server in servers:
+        if not isinstance(server, dict):
+            continue
+        name = str(server.get("name") or "").lower()
+        status = str(server.get("status") or "").lower()
+        if "codegraph" in name and status == "connected":
+            return True
+    return False
 
 
 def append_normalized(log_path: Path, summary: CodeGraphSummary) -> None:
