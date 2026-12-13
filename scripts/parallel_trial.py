@@ -41,6 +41,8 @@ JOB_COUNTS = (1, 2, 4)
 MIN_REPETITIONS = 3
 BRANCH = "main"
 TRACKER_EXPORT = ".beads/"
+INDEX_DIR = ".codegraph"
+INDEX_TIMEOUT_SECONDS = 600
 SMOKE = "smoke"
 RELEASE = "release"
 
@@ -255,7 +257,8 @@ def _git(*args: str, cwd: Path | None = None) -> str:
     }
     done = subprocess.run(
         ["git", "-c", "core.hooksPath=/dev/null", *args],
-        cwd=cwd, env=env, capture_output=True, text=True, check=False,
+        cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+        check=False,
     )
     if done.returncode != 0:
         raise TrialError(f"git {' '.join(args)} failed: {done.stderr.strip()}")
@@ -263,11 +266,17 @@ def _git(*args: str, cwd: Path | None = None) -> str:
 
 
 def tree_digest(root: Path) -> str:
-    """One hash over every path, mode and content beneath ``root``."""
+    """One hash over every path, mode and content beneath ``root``.
+
+    A CodeGraph index directory is a derived cache whose files change as it
+    syncs, so it is skipped wherever it sits.
+    """
 
     digest = hashlib.sha256()
     for path in sorted(root.rglob("*")):
         rel = path.relative_to(root).as_posix()
+        if INDEX_DIR in path.relative_to(root).parts:
+            continue
         if path.is_symlink():
             digest.update(f"L\0{rel}\0{os.readlink(path)}\0".encode())
         elif path.is_file():
@@ -310,10 +319,42 @@ def bd_filer(repo: Path, packet: Mapping[str, Any]) -> str:
 
 
 def _run_bd(repo: Path, *args: str) -> str:
-    done = subprocess.run(["bd", *args], cwd=repo, capture_output=True, text=True, check=False)
+    done = subprocess.run(
+        ["bd", *args], cwd=repo, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+        check=False,
+    )
     if done.returncode != 0:
         raise TrialError(f"bd {args[0]} failed: {done.stderr.strip()}")
     return done.stdout
+
+
+#: Builds or refreshes the CodeGraph index of one repository; raises TrialError.
+Indexer = Callable[[Path], None]
+
+
+def _codegraph(repo: Path, *args: str) -> None:
+    binary = shutil.which("codegraph")
+    if binary is None:
+        raise TrialError(f"cannot index {repo}: the codegraph CLI is not on PATH")
+    try:
+        done = subprocess.run(
+            [binary, *args, str(repo)], cwd=repo, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=INDEX_TIMEOUT_SECONDS, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise TrialError(
+            f"codegraph {args[0]} timed out after {INDEX_TIMEOUT_SECONDS}s in {repo}"
+        ) from None
+    if done.returncode != 0:
+        detail = (done.stderr or done.stdout).strip()
+        raise TrialError(f"codegraph {args[0]} failed in {repo}: {detail}")
+
+
+def codegraph_indexer(repo: Path) -> None:
+    """Live snapshots: build the index the grind's required CodeGraph check needs."""
+
+    _codegraph(repo, "init", "--yes", "--local-only")
+    _codegraph(repo, "sync", "--quiet")
 
 
 @dataclass(frozen=True)
@@ -325,8 +366,14 @@ class Snapshot:
     issues: tuple[str, ...]
 
 
-def build_queue(kind: str, dest: Path, *, filer: Filer = json_filer) -> Snapshot:
-    """Build one pristine queue: repository, tracker and bare origin together."""
+def build_queue(
+    kind: str, dest: Path, *, filer: Filer = json_filer, indexer: Indexer | None = None
+) -> Snapshot:
+    """Build one pristine queue: repository, tracker and bare origin together.
+
+    The index stays out of the seed commit through ``.git/info/exclude`` and
+    is built after the push, before the digest is taken.
+    """
 
     if dest.exists():
         raise TrialError(f"snapshot {dest} already exists")
@@ -342,11 +389,17 @@ def build_queue(kind: str, dest: Path, *, filer: Filer = json_filer) -> Snapshot
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text("")
     ids = tuple(filer(repo, issue.packet()) for issue in issues)
+    exclude = repo / ".git" / "info" / "exclude"
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    with exclude.open("a") as handle:
+        handle.write(f"{INDEX_DIR}/\n")
     _git("add", "-A", cwd=repo)
     _git("commit", "--quiet", "-m", f"Seed the {kind} trial queue", cwd=repo)
     _git("remote", "add", "origin", "../origin.git", cwd=repo)
     _git("push", "--quiet", "origin", BRANCH, cwd=repo)
     base = _git("rev-parse", "HEAD", cwd=repo).strip()
+    if indexer is not None:
+        indexer(repo)
     return Snapshot(kind, str(dest), tree_digest(dest), base, ids)
 
 
@@ -470,6 +523,18 @@ class Outcome:
     interventions: int = 0
     cost_usd: float | None = None
     retries: int = 0
+    reason: str = ""
+
+    @property
+    def failed(self) -> bool:
+        return self.timed_out or self.exit_code != 0
+
+    def failure_reason(self) -> str:
+        if self.reason:
+            return self.reason
+        if self.timed_out:
+            return "grind timed out"
+        return f"grind exited {self.exit_code}"
 
 
 class Executor(Protocol):
@@ -555,6 +620,10 @@ class GrindExecutor:
         from ortus.core.parallel.events import read_events, trial_metrics
 
         repo = workdir / "repo"
+        try:
+            _codegraph(repo, "sync", "--quiet")
+        except TrialError as exc:
+            return Outcome(exit_code=-1, reason=f"precondition failed: {exc}")
         argv = [
             "ortus", "grind", str(repo), "--jobs", str(cell.jobs),
             "--backend", controls.backend,
@@ -564,7 +633,10 @@ class GrindExecutor:
             argv.append("--prototype")
         timed_out = False
         try:
-            done = subprocess.run(argv, cwd=repo, timeout=controls.timeout_seconds, check=False)
+            done = subprocess.run(
+                argv, cwd=repo, stdin=subprocess.DEVNULL, timeout=controls.timeout_seconds,
+                check=False,
+            )
             code = done.returncode
         except subprocess.TimeoutExpired:
             timed_out, code = True, -1
@@ -601,18 +673,32 @@ def prepare_trial(
     evidence: str = SMOKE,
     repetitions: int = MIN_REPETITIONS,
     filer: Filer = json_filer,
+    indexer: Indexer | None = None,
 ) -> dict[str, Any]:
-    """Snapshot each queue once and write the trial manifest."""
+    """Snapshot each queue once and write the trial manifest.
+
+    A snapshot that fails to build takes the snapshots it shares a prepare
+    with along, so the same root can be prepared again.
+    """
 
     if (root / "manifest.json").exists():
         raise TrialError(f"{root} already holds a trial; resume it with `run`")
     if evidence not in (SMOKE, RELEASE):
         raise ValueError(f"unknown evidence kind: {evidence}")
     root.mkdir(parents=True, exist_ok=True)
-    snapshots = {
-        kind: asdict(build_queue(kind, root / "snapshots" / kind, filer=filer))
-        for kind in QUEUES
-    }
+    snapshot_root = root / "snapshots"
+    fresh = not snapshot_root.exists()
+    try:
+        snapshots = {
+            kind: asdict(
+                build_queue(kind, snapshot_root / kind, filer=filer, indexer=indexer)
+            )
+            for kind in QUEUES
+        }
+    except Exception:
+        if fresh:
+            shutil.rmtree(snapshot_root, ignore_errors=True)
+        raise
     manifest = {
         "schema": SCHEMA,
         "evidence": evidence,
@@ -639,7 +725,9 @@ def run_trial(root: Path, cell_id: str, executor: Executor) -> dict[str, Any]:
 
     A cell with a recorded result is final and is returned unchanged; a cell
     directory without one is an interrupted attempt, kept aside for the record
-    and counted, and the cell restarts from its snapshot.
+    and counted, and the cell restarts from its snapshot. An attempt whose
+    grind fails or times out records ``failed-N.json`` instead of a result,
+    keeps its work as ``failed-N`` and raises, so the cell stays retryable.
     """
 
     manifest = load_manifest(root)
@@ -671,6 +759,19 @@ def run_trial(root: Path, cell_id: str, executor: Executor) -> dict[str, Any]:
     started = time.monotonic()
     restore(snapshot, work)
     outcome = executor.run(cell, work, controls)
+    if outcome.failed:
+        attempt = len(list(cell_root.glob("failed-*.json"))) + 1
+        reason = outcome.failure_reason()
+        _write_json(cell_root / f"failed-{attempt}.json", {
+            "cell_id": cell_id,
+            "attempt": attempt,
+            "exit_code": outcome.exit_code,
+            "timed_out": outcome.timed_out,
+            "reason": reason,
+            "outcome": asdict(outcome),
+        })
+        work.rename(cell_root / f"failed-{attempt}")
+        raise TrialError(f"cell {cell_id} failed (attempt {attempt}): {reason}")
     _git("fetch", "--quiet", "origin", cwd=work / "repo")
     local = _git("rev-parse", BRANCH, cwd=work / "repo").strip()
     remote = _git("--git-dir", str(work / "origin.git"), "rev-parse", BRANCH).strip()
@@ -724,6 +825,17 @@ def release_results(root: Path) -> list[dict[str, Any]]:
     return results
 
 
+def cell_state(root: Path, cell_id: str) -> str:
+    """``done`` with a result, ``failed`` with only failed attempts, else ``pending``."""
+
+    cell_root = root / "cells" / cell_id
+    if (cell_root / "result.json").exists():
+        return "done"
+    if any(cell_root.glob("failed-*.json")):
+        return "failed"
+    return "pending"
+
+
 # -- command line ------------------------------------------------------------
 
 
@@ -741,7 +853,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     run.add_argument("--cell", required=True)
     run.add_argument("--live", action="store_true", help="drive the authenticated backend")
     run.add_argument("--fault", action="append", choices=FAULTS, default=[])
-    status = sub.add_parser("status", help="list cells and whether each has a result")
+    status = sub.add_parser("status", help="list cells as done, failed or pending")
     status.add_argument("root", type=Path)
     args = parser.parse_args(argv)
 
@@ -753,6 +865,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 evidence=RELEASE if args.live else SMOKE,
                 repetitions=args.repetitions,
                 filer=bd_filer if args.live else json_filer,
+                indexer=codegraph_indexer if args.live else None,
             )
             print(f"prepared {args.root}")
         elif args.command == "run":
@@ -770,8 +883,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             manifest = load_manifest(args.root)
             for spec in manifest["cells"]:
-                done = (args.root / "cells" / spec["cell_id"] / "result.json").exists()
-                print(f"{spec['cell_id']}\t{'done' if done else 'pending'}")
+                print(f"{spec['cell_id']}\t{cell_state(args.root, spec['cell_id'])}")
     except TrialError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

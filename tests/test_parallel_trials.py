@@ -6,6 +6,7 @@ tracker beside each queue and local bare origins. Nothing authenticates.
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import json
 import sys
@@ -161,3 +162,157 @@ def test_audit(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError):
         _fake("independent", "unknown_fault")
+
+
+def _fake_indexer(calls: list[Path]):
+    def index(repo: Path) -> None:
+        calls.append(repo)
+        (repo / ".codegraph").mkdir()
+        (repo / ".codegraph" / "codegraph.db").write_bytes(b"index v1")
+
+    return index
+
+
+def test_snapshot_indexed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[Path] = []
+    root = tmp_path / "trial"
+    manifest = trial.prepare_trial(
+        root, trial.Controls(model="pinned-model"), indexer=_fake_indexer(calls)
+    )
+    snapshots = manifest["snapshots"]
+    assert sorted(calls) == sorted(Path(s["path"]) / "repo" for s in snapshots.values())
+    for snap in snapshots.values():
+        assert (Path(snap["path"]) / "repo" / ".codegraph" / "codegraph.db").is_file()
+        assert trial.tree_digest(Path(snap["path"])) == snap["digest"]
+
+    # Smoke prepare indexes nothing; live prepare wires the real indexer.
+    seen: dict = {}
+    monkeypatch.setattr(trial, "prepare_trial", lambda *a, **kw: seen.update(kw))
+    assert trial.main(["prepare", str(tmp_path / "live"), "--model", "m", "--live"]) == 0
+    assert seen["indexer"] is trial.codegraph_indexer
+    assert trial.main(["prepare", str(tmp_path / "smoke"), "--model", "m"]) == 0
+    assert seen["indexer"] is None
+    monkeypatch.undo()
+
+    # A missing CLI fails prepare and leaves the root preparable again.
+    monkeypatch.setattr(trial.shutil, "which", lambda name: None)
+    broken = tmp_path / "broken"
+    with pytest.raises(trial.TrialError, match="codegraph CLI is not on PATH"):
+        trial.prepare_trial(
+            broken, trial.Controls(model="m"), indexer=trial.codegraph_indexer
+        )
+    assert not (broken / "manifest.json").exists()
+    assert not (broken / "snapshots").exists()
+    monkeypatch.undo()
+    assert trial.prepare_trial(broken, trial.Controls(model="m"))["snapshots"]
+
+
+def test_index_not_in_digest(tmp_path: Path) -> None:
+    calls: list[Path] = []
+    snap = trial.build_queue(
+        "independent", tmp_path / "snap", indexer=_fake_indexer(calls)
+    )
+    repo = tmp_path / "snap" / "repo"
+    tracked = trial._git("ls-files", cwd=repo).split()
+    assert tracked and not any(p.startswith(".codegraph") for p in tracked)
+    assert trial._git("status", "--porcelain", cwd=repo) == ""
+    assert ".codegraph/" in (repo / ".git" / "info" / "exclude").read_text()
+
+    # The index may change as it syncs without moving the digest.
+    (repo / ".codegraph" / "codegraph.db").write_bytes(b"index v2")
+    (repo / ".codegraph" / "wal").write_text("more")
+    assert trial.tree_digest(tmp_path / "snap") == snap.digest
+    copy = trial.restore(snap, tmp_path / "copy")
+    assert (copy / "repo" / ".codegraph" / "wal").is_file()
+
+    # Anything outside the index still moves it.
+    (repo / "README.md").write_text("drift\n")
+    assert trial.tree_digest(tmp_path / "snap") != snap.digest
+
+
+def _is_devnull(node: ast.expr) -> bool:
+    return (
+        isinstance(node, ast.Attribute)
+        and node.attr == "DEVNULL"
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "subprocess"
+    )
+
+
+def test_subprocess_stdin() -> None:
+    tree = ast.parse(_SCRIPT.read_text())
+    calls = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "subprocess"
+    ]
+    assert len(calls) >= 4
+    for call in calls:
+        stdin = [kw.value for kw in call.keywords if kw.arg == "stdin"]
+        assert stdin and _is_devnull(stdin[0]), f"line {call.lineno} lacks stdin=DEVNULL"
+
+
+class _Flaky:
+    """Fails with each scripted outcome in turn, then lands like the fake executor."""
+
+    evidence = trial.SMOKE
+
+    def __init__(self, queue: str, failures: list) -> None:
+        self.inner = _fake(queue)
+        self.failures = list(failures)
+
+    def run(self, cell, workdir, controls):
+        if self.failures:
+            return self.failures.pop(0)
+        return self.inner.run(cell, workdir, controls)
+
+    def closed(self, workdir):
+        return self.inner.closed(workdir)
+
+
+def test_failed_cell_retryable(
+    tmp_path: Path, capsys: pytest.CaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "trial"
+    _prepare(root)
+    cell = "independent.j2.r1"
+    cell_root = root / "cells" / cell
+    flaky = _Flaky("independent", [
+        trial.Outcome(exit_code=1),
+        trial.Outcome(exit_code=-1, timed_out=True),
+    ])
+
+    with pytest.raises(trial.TrialError, match="grind exited 1"):
+        trial.run_trial(root, cell, flaky)
+    assert not (cell_root / "result.json").exists()
+    assert not (cell_root / "work").exists()
+    first = json.loads((cell_root / "failed-1.json").read_text())
+    assert first["exit_code"] == 1 and first["reason"] == "grind exited 1"
+    assert (cell_root / "failed-1").is_dir()
+
+    assert trial.main(["status", str(root)]) == 0
+    states = dict(line.split("\t") for line in capsys.readouterr().out.splitlines())
+    assert states[cell] == "failed"
+    assert states["shared.j1.r1"] == "pending"
+
+    with pytest.raises(trial.TrialError, match="timed out"):
+        trial.run_trial(root, cell, flaky)
+    second = json.loads((cell_root / "failed-2.json").read_text())
+    assert second["timed_out"] is True
+    assert first == json.loads((cell_root / "failed-1.json").read_text())
+
+    result = trial.run_trial(root, cell, flaky)
+    assert result["audit"]["safe"] is True
+    assert result["interrupted_attempts"] == 0
+    assert trial.cell_state(root, cell) == "done"
+
+    # The command line exits nonzero on a failed cell.
+    def failing(self, cell, workdir, controls):
+        return trial.Outcome(exit_code=2)
+
+    monkeypatch.setattr(trial.FakeExecutor, "run", failing)
+    assert trial.main(["run", str(root), "--cell", "shared.j1.r1"]) == 1
+    assert "grind exited 2" in capsys.readouterr().err
+    assert trial.cell_state(root, "shared.j1.r1") == "failed"
