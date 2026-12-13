@@ -461,6 +461,9 @@ class WorkerSandbox:
             # A user installation can be a symlink to a versioned binary.
             # Allow the resolved executable only, never its whole directory.
             bins = [str(Path(shutil.which(name)).parent) for name in tools] + bins
+            # /usr/bin/git is an xcrun shim: resolve git to the real binary
+            # the profile already allows, ahead of /usr/bin.
+            bins.insert(bins.index("/usr/bin"), str(Path(_canary_git()).parent))
             if self.relay:
                 env.update(self.relay._environment(self.relay.port))
         else:

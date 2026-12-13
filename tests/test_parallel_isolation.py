@@ -157,6 +157,7 @@ def _darwin_profile(
     python=_INTERPRETER,
     base=_PREFIX,
     git=_GIT,
+    with_env=False,
 ):
     """Build the macOS profile on any host with a faked toolchain layout."""
     ws = _allocate(rig, key)
@@ -179,8 +180,54 @@ def _darwin_profile(
         lambda path: os.fspath(path) in fake_dirs or real_isdir(path),
     )
     monkeypatch.setattr(sys, "platform", "darwin")
-    args, _ = WorkerSandbox(ws)._profile()
-    return ws, args[-1]
+    args, env = WorkerSandbox(ws)._profile()
+    return (ws, args[-1], env) if with_env else (ws, args[-1])
+
+
+def _worker_argv(script, *args):
+    """A sandboxed test worker run by the real, non-shim interpreter."""
+    return [isolation._canary_python(), "-IS", "-c", script, *args]
+
+
+def test_worker_python_is_real_interpreter_on_darwin(monkeypatch, tmp_path):
+    real = tmp_path / "bin/python3.12"
+    real.parent.mkdir()
+    real.write_text("")
+    real.chmod(0o755)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(sys, "executable", str(real))
+    argv = _worker_argv("pass", "x")
+    assert argv == [str(real), "-IS", "-c", "pass", "x"]
+    assert not argv[0].startswith("/usr/bin/")
+
+
+def test_worker_python_is_system_interpreter_on_linux(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert _worker_argv("pass")[0] == "/usr/bin/python3"
+
+
+def test_darwin_worker_path_resolves_real_git_before_usr_bin(rig, monkeypatch):
+    git = _VERSIONED + "/usr/bin/git"
+    ws, _, env = _darwin_profile(rig, monkeypatch, git=git, with_env=True)
+    path = env["PATH"].split(os.pathsep)
+    real = _VERSIONED + "/usr/bin"
+    assert path.count(real) == 1
+    assert path.index(str(ws.runtime / "venv/bin")) < path.index(real)
+    assert path.index(real) < path.index("/usr/bin") < path.index("/bin")
+
+
+def test_linux_worker_path_keeps_usr_bin_git(rig, monkeypatch):
+    ws = _allocate(rig, "one")
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(isolation, "_binary", lambda name: Path("/usr/bin") / name)
+    monkeypatch.setattr(isolation, "_canary_git", lambda: _GIT)
+    _, env = WorkerSandbox(ws)._profile()
+    assert env["PATH"].split(os.pathsep) == [
+        "/run/ortus/bin",
+        str(ws.runtime / "venv/bin"),
+        "/usr/bin",
+        "/bin",
+    ]
 
 
 def test_darwin_profile_allows_resolved_developer_dir(rig, monkeypatch):
@@ -686,16 +733,13 @@ def test_host_denials(rig, monkeypatch, online):
     async def run(fd):
         async with isolation.probe_relay() if online else nullcontext() as relay:
             worker = await WorkerSandbox(ws, relay).start(
-                [
-                    "/usr/bin/python3",
-                    "-IS",
-                    "-c",
+                _worker_argv(
                     _WORKER,
                     str(fd),
                     str(online),
                     *map(str, protected),
                     str(rig.origin),
-                ]
+                )
             )
             stdout, stderr = await worker.communicate()
         assert worker.returncode == 0, stderr

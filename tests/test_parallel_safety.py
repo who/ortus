@@ -50,6 +50,7 @@ from tests.parallel_support import (
     stub_tools,
 )
 from tests.test_parallel_graph import Graph, _checkout
+from tests.test_parallel_isolation import _worker_argv
 from tests.test_parallel_lock import _holder
 from tests.test_parallel_monitor import _start
 from tests.test_parallel_pool import (
@@ -394,15 +395,7 @@ def _hostile(rig, monkeypatch) -> None:  # noqa: F811
 
     async def run():
         worker = await WorkerSandbox(ws).start(
-            [
-                "/usr/bin/python3",
-                "-IS",
-                "-c",
-                _HOSTILE,
-                str(rig.repo),
-                str(rig.origin),
-                *map(str, protected),
-            ]
+            _worker_argv(_HOSTILE, str(rig.repo), str(rig.origin), *map(str, protected))
         )
         stdout, stderr = await worker.communicate()
         assert worker.returncode == 0, stderr
@@ -413,6 +406,15 @@ def _hostile(rig, monkeypatch) -> None:  # noqa: F811
     assert git(rig.repo, "rev-parse", "HEAD") == base
     assert git(rig.origin, "rev-parse", "HEAD") == remote
     assert git(sibling.checkout, "rev-parse", "HEAD") == base
+
+
+def test_hostile_worker_python_is_real_interpreter(monkeypatch, tmp_path) -> None:
+    real = tmp_path / "python3.12"
+    real.write_text("")
+    real.chmod(0o755)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(sys, "executable", str(real))
+    assert _worker_argv(_HOSTILE, "repo")[:3] == [str(real), "-IS", "-c"]
 
 
 def _canary(rig, monkeypatch) -> None:  # noqa: F811
