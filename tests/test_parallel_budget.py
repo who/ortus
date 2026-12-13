@@ -19,7 +19,7 @@ pytestmark = pytest.mark.integration
 _SHARED = WorkScope(None)
 
 
-def test_capacity(workers, monkeypatch):
+def test_capacity(workers, monkeypatch):  # noqa: F811 - pytest fixture
     _, supervisor, launch = workers
     budget = supervisor.budget
     assert budget.capacity == 4

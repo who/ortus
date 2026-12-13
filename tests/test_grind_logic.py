@@ -9,7 +9,6 @@ from pathlib import Path
 import pytest
 
 from ortus.core.grind_logic import (
-    BuiltCondition,
     CONDITION_CEILING,
     ConditionTooLong,
     FlockBusy,

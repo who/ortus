@@ -116,7 +116,9 @@ def test_prompt(tmp_path: Path) -> None:
     )
 
     # The example command carries a forecast the validator accepts.
-    line = next(l for l in prompt.splitlines() if "ortus.core.parallel.scope" in l and "{" in l)
+    line = next(
+        row for row in prompt.splitlines() if "ortus.core.parallel.scope" in row and "{" in row
+    )
     declared = json.loads(line[line.index("'") + 1 : line.rindex("'")])
     repo = tmp_path / "example"
     (repo / "src/example").mkdir(parents=True)

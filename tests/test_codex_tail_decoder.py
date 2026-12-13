@@ -10,21 +10,13 @@ Three acceptance conditions, one per section below:
    by pattern-matching the raw line.
 3. A malformed/unparseable event fails loudly with a diagnostic instead of
    being silently skipped.
-
-If ``ortus/tail.sh`` is still present, its ``--decode`` mode is checked
-against the same golden. The bash-era ``template/ortus/tail.sh`` mirror
-is gone; the Python decoder is canonical.
 """
 
 from __future__ import annotations
 
 import json
-import os
-import shutil
-import subprocess
 from pathlib import Path
 
-import pytest
 
 from ortus.commands.tail import (
     CODEX_DECODE_ERROR_PREFIX,
@@ -37,7 +29,6 @@ HAPPY_FIXTURE = FIXTURES / "codex-exec-events.jsonl"
 FAILED_FIXTURE = FIXTURES / "codex-exec-events-failed.jsonl"
 HAPPY_GOLDEN = FIXTURES / "codex-tail-golden.txt"
 FAILED_GOLDEN = FIXTURES / "codex-tail-golden-failed.txt"
-TAIL_SH = REPO_ROOT / "ortus" / "tail.sh"
 
 
 def _render(path: Path, *, show_tools: bool = True, show_system: bool = True) -> str:
@@ -47,30 +38,6 @@ def _render(path: Path, *, show_tools: bool = True, show_system: bool = True) ->
         if rendered is not None:
             out.append(rendered)
     return "\n".join(out) + "\n"
-
-
-def _render_sh(path: Path, *, tail_sh: Path = TAIL_SH) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        ["bash", str(tail_sh), "--codex", "--decode", str(path)],
-        capture_output=True,
-        text=True,
-        env={
-            "NO_COLOR": "1",
-            "SHOW_TOOLS": "true",
-            "SHOW_SYSTEM": "true",
-            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-            # tail.sh mktemps a scratch file at startup; honour the sandbox's
-            # writable temp dir rather than assuming /tmp.
-            "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
-        },
-    )
-
-
-requires_jq = pytest.mark.skipif(shutil.which("jq") is None, reason="jq not installed")
-requires_bash_tail = pytest.mark.skipif(
-    not (REPO_ROOT / "ortus" / "tail.sh").is_file(),
-    reason="bash-era tail.sh has been archived; Python decoder is canonical",
-)
 
 
 # ---------------------------------------------------------------------------
@@ -136,15 +103,6 @@ def test_tool_and_thinking_events_respect_verbosity_gates() -> None:
     assert _format_codex_line(reasoning, show_tools=False, show_system=True) is not None
 
 
-@requires_jq
-@requires_bash_tail
-def test_bash_decoder_matches_the_same_golden() -> None:
-    """ortus/tail.sh --decode must render byte-identically to the Python decoder."""
-    proc = _render_sh(HAPPY_FIXTURE)
-    assert proc.returncode == 0, proc.stderr
-    assert proc.stdout == HAPPY_GOLDEN.read_text(encoding="utf-8"), proc.stdout
-
-
 # ---------------------------------------------------------------------------
 # 2. Typed fields only — never free-text greps
 # ---------------------------------------------------------------------------
@@ -197,17 +155,6 @@ def test_event_without_a_type_field_fails_loudly() -> None:
 def test_non_object_event_fails_loudly() -> None:
     rendered = _format_codex_line("{}", show_tools=True, show_system=True)
     assert rendered is not None and rendered.startswith(CODEX_DECODE_ERROR_PREFIX)
-
-
-@requires_jq
-@requires_bash_tail
-def test_bash_decoder_fails_loudly_and_nonzero_on_truncated_event(tmp_path: Path) -> None:
-    bad = tmp_path / "codex-truncated.jsonl"
-    bad.write_text('{"type":"item.completed","item":{"id":"i","type":"agent_\n', encoding="utf-8")
-    proc = _render_sh(bad)
-    assert proc.returncode != 0
-    assert CODEX_DECODE_ERROR_PREFIX in proc.stderr
-    assert CODEX_DECODE_ERROR_PREFIX in proc.stdout
 
 
 # ---------------------------------------------------------------------------

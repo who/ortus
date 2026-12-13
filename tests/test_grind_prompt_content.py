@@ -14,10 +14,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-RALPH_PROMPT = REPO_ROOT / "ortus" / "prompts" / "ralph-prompt.md"
 
 
 def test_bound_goal_checks_owner_status_human_and_skips_selection():
@@ -250,19 +248,6 @@ def test_worker_prompt_drops_harness_inject_and_compact() -> None:
     assert "Ortus owns merging" not in body
     assert "**Compact" not in body
     assert "/compact" not in body
-
-
-# ---------------------------------------------------------------------------
-# (4) ralph-prompt superseded-by preamble
-# ---------------------------------------------------------------------------
-
-
-def test_ralph_prompt_marked_superseded() -> None:
-    """The legacy bash prompt, while it existed, had to carry a superseded note."""
-    if not RALPH_PROMPT.exists():
-        pytest.skip("ralph-prompt.md already removed (Phase 5 sunset complete)")
-    body = RALPH_PROMPT.read_text(encoding="utf-8")
-    assert "SUPERSEDED" in body or "superseded" in body.lower(), body[:400]
 
 
 # ---------------------------------------------------------------------------

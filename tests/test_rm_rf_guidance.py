@@ -50,8 +50,7 @@ def test_settings_template_still_denies_rm_rf() -> None:
     ],
 )
 def test_goal_prompt_carries_rm_rf_guidance_while_denied(arm: str, text: str) -> None:
-    if _RM_RF_DENY not in _deny_rules():
-        pytest.skip("template no longer denies rm -rf; guidance not required")
+    assert _RM_RF_DENY in _deny_rules(), "template dropped the rm -rf deny"
     assert "`rm -rf` is denied" in text, arm
     assert "`&&`" in text and "`;` chain" in text, arm
     assert "mktemp -d" in text, arm

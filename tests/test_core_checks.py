@@ -483,8 +483,8 @@ def test_untagged_criterion_is_unchanged(
     assert record.base_exit_code is None and record.base_output == ""
     assert result.ok
     line = next(
-        l for l in render_tracker_comment(result).splitlines()
-        if l.startswith("- AC-1")
+        row for row in render_tracker_comment(result).splitlines()
+        if row.startswith("- AC-1")
     )
     assert line == (
         f"- AC-1: pass — exit 0 in {record.duration_seconds:.1f}s — "
