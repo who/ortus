@@ -109,6 +109,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y bubblewrap
+          # Ubuntu 24.04 runners restrict unprivileged user namespaces through
+          # AppArmor, which bubblewrap needs for the worker-isolation proof.
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
 
       - name: Create venv (matrix Python)
         run: uv venv --python ${{ matrix.python-version }}
@@ -125,6 +130,9 @@ jobs:
           # guard stays on — a pathological test still trips 25s — without a
           # healthy one reddening main for having shared a core.
           ORTUS_TEST_BUDGET_SCALE: '5'
+          # The worker-isolation proofs fail rather than skip here, so the
+          # gate can never pass by skipping the confinement checks.
+          ORTUS_REQUIRE_WORKER_ISOLATION: "1"
         run: |
           uv run pytest -m "fast or integration" -n auto \
             --test-timeout=180 --enforce-duration-budget --durations=20 \

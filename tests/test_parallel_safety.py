@@ -43,7 +43,12 @@ from ortus.core.parallel.transport import RelaySettings
 from ortus.core.parallel.workspace import AttemptWorkspace
 from ortus.core.profiles import AgentProfile, Phase
 from tests.conftest import copy_bd_workspace, run_bd
-from tests.parallel_support import ParallelRig, git
+from tests.parallel_support import (
+    ParallelRig,
+    git,
+    skip_or_fail_isolation,
+    stub_tools,
+)
 from tests.test_parallel_graph import Graph, _checkout
 from tests.test_parallel_lock import _holder
 from tests.test_parallel_monitor import _start
@@ -350,9 +355,13 @@ def _allocate(rig, key) -> AttemptWorkspace:
 
 
 def _hostile(rig, monkeypatch) -> None:  # noqa: F811
-    if not isolation.probe_isolation(rig.repo):
+    # The startup rig's stubs refuse every call; the relay canary needs a
+    # claude that answers --version, exactly like the isolation rig.
+    stub_tools(rig.root / "tools", monkeypatch)
+    reason = isolation.isolation_unavailable_reason(rig.repo)
+    if reason is not None:
         # An explicit unavailable verdict: this host proves nothing here.
-        pytest.skip("unavailable: worker isolation unsupported on this host")
+        skip_or_fail_isolation(reason)
     _export(rig)
     ws, sibling = _allocate(rig, "one"), _allocate(rig, "two")
     base = git(rig.repo, "rev-parse", "HEAD")

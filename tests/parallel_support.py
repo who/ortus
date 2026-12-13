@@ -15,10 +15,31 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 from uuid import uuid4
 
+import pytest
+
 from ortus.core.bd import BdClient, BdError
 from ortus.core.parallel.state import Attempt, Run, RunStore
 
 _TIMEOUT = 15
+REQUIRE_ISOLATION = "ORTUS_REQUIRE_WORKER_ISOLATION"
+
+
+def skip_or_fail_isolation(reason: str) -> None:
+    """Fail when CI requires the worker-isolation proof, otherwise skip with why."""
+    message = f"unavailable: worker isolation unsupported on this host ({reason})"
+    if os.environ.get(REQUIRE_ISOLATION) == "1":
+        pytest.fail(f"{REQUIRE_ISOLATION}=1 but {message}")
+    pytest.skip(message)
+
+
+def stub_tools(directory: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Put bd and claude stubs that only answer --version first on PATH."""
+    directory.mkdir(parents=True, exist_ok=True)
+    for name in ("bd", "claude"):
+        binary = directory / name
+        binary.write_text('#!/bin/sh\ntest "$1" = --version\n')
+        binary.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{directory}{os.pathsep}{os.environ['PATH']}")
 
 
 def git(repo: Path, *args: str) -> str:

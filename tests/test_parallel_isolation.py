@@ -11,7 +11,7 @@ import sys
 import tempfile
 from contextlib import nullcontext
 from pathlib import Path
-from unittest.mock import Mock, call
+from unittest.mock import MagicMock, Mock, call
 
 import pytest
 
@@ -21,7 +21,13 @@ from ortus.core.parallel import isolation, preflight
 from ortus.core.parallel.isolation import IsolationError, WorkerSandbox
 from ortus.core.parallel.transport import RelaySettings
 from ortus.core.parallel.workspace import AttemptWorkspace
-from tests.parallel_support import ParallelRig, git
+from tests.parallel_support import (
+    REQUIRE_ISOLATION,
+    ParallelRig,
+    git,
+    skip_or_fail_isolation,
+    stub_tools,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -34,11 +40,7 @@ def rig(tmp_path, monkeypatch):
         (beads / "issues.jsonl").write_text("inert\n")
         git(rig.repo, "add", ".beads")
         git(rig.repo, "commit", "-qm", "Add export")
-        for name in ("bd", "claude"):
-            binary = tmp_path / name
-            binary.write_text('#!/bin/sh\ntest "$1" = --version\n')
-            binary.chmod(0o755)
-        monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+        stub_tools(tmp_path, monkeypatch)
         yield rig
 
 
@@ -230,12 +232,13 @@ def test_host_denials(rig, monkeypatch, online):
             ).returncode
         ):
             assert not isolation.probe_isolation(rig.repo)
-            pytest.skip("unsupported host: bubblewrap namespaces unavailable")
+            skip_or_fail_isolation("bubblewrap namespaces unavailable")
     elif sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").exists():
         assert not isolation.probe_isolation(rig.repo)
-        pytest.skip("unsupported host: no worker isolation primitive")
+        skip_or_fail_isolation("no worker isolation primitive")
 
-    assert isolation.probe_isolation(rig.repo)
+    reason = isolation.isolation_unavailable_reason(rig.repo)
+    assert reason is None, reason
     ws, sibling = _allocate(rig, "one"), _allocate(rig, "two")
     base = git(rig.repo, "rev-parse", "HEAD")
     remote = git(rig.origin, "rev-parse", "HEAD")
@@ -284,3 +287,105 @@ def test_host_denials(rig, monkeypatch, online):
     assert git(rig.repo, "rev-parse", "HEAD") == base
     assert git(rig.origin, "rev-parse", "HEAD") == remote
     assert (ws.checkout / ".beads/issues.jsonl").read_text() == "inert\n"
+
+
+@pytest.mark.parametrize("value", ["1", "0", "true", None])
+def test_require_isolation_guard(monkeypatch, value):
+    if value is None:
+        monkeypatch.delenv(REQUIRE_ISOLATION, raising=False)
+    else:
+        monkeypatch.setenv(REQUIRE_ISOLATION, value)
+    outcome = pytest.fail.Exception if value == "1" else pytest.skip.Exception
+    with pytest.raises(outcome, match="canary failed \\(stage=relay"):
+        skip_or_fail_isolation("canary failed (stage=relay, returncode=1): boom")
+
+
+@pytest.mark.parametrize("stage", ["offline", "relay"])
+def test_canary_reason_names_stage_returncode_and_stderr(rig, monkeypatch, stage):
+    ws = _allocate(rig, "one")
+    noise = b"x" * 5000 + "\xff tail: claude exited 99".encode("latin-1")
+
+    async def failing(self, profile, argv):
+        proc = Mock(returncode=7)
+
+        async def communicate():
+            return b"", noise
+
+        proc.communicate = communicate
+        return proc
+
+    monkeypatch.setattr(WorkerSandbox, "_spawn", failing)
+    scratch = tempfile.TemporaryDirectory
+
+    def writable(*args, dir=None, **kwargs):
+        # The canary stages under /tmp; a read-only /tmp must not hide the reason.
+        return scratch(*args, dir=None if dir == "/tmp" else dir, **kwargs)
+
+    monkeypatch.setattr(isolation.tempfile, "TemporaryDirectory", writable)
+
+    def unused_socket(*args):
+        # The spawn is faked, so the canary's listeners are never connected.
+        fake = MagicMock()
+        fake.__enter__.return_value = fake
+        fake.getsockname.return_value = ("127.0.0.1", 1)
+        return fake
+
+    monkeypatch.setattr(
+        isolation, "socket", Mock(socket=unused_socket, AF_UNIX=socket.AF_UNIX)
+    )
+    relay = RelaySettings(port=1, token="t") if stage == "relay" else None
+    sandbox = WorkerSandbox(ws, relay)
+    with pytest.raises(IsolationError) as caught:
+        asyncio.run(sandbox._check(([], {})))
+    message = str(caught.value)
+    assert f"stage={stage}" in message
+    assert "returncode=7" in message
+    assert message.endswith("tail: claude exited 99")
+    assert "\ufffd" in message
+    assert len(message) < 2200
+
+
+def test_canary_reason_reported_by_probe(rig, monkeypatch):
+    def unavailable(name):
+        raise IsolationError(f"worker isolation requires {name}")
+
+    monkeypatch.setattr(isolation, "_binary", unavailable)
+    reason = isolation.isolation_unavailable_reason(rig.repo)
+    assert reason is not None and "worker isolation requires" in reason
+    assert not isolation.probe_isolation(rig.repo)
+
+
+def _workflow_step(text: str, name: str) -> str:
+    start = text.index(f"- name: {name}\n")
+    end = text.find("\n      - name:", start)
+    return text[start:] if end < 0 else text[start:end]
+
+
+def test_workflow_requires_worker_isolation():
+    text = (Path(__file__).parents[1] / ".github/workflows/test.yml").read_text()
+    gate = _workflow_step(text, "Run comprehensive hermetic pytest gate")
+    env = gate[gate.index("env:") : gate.index("run:")]
+    assert f'{REQUIRE_ISOLATION}: "1"' in env
+    prereq = _workflow_step(text, "Install sandbox prereq (Linux only)")
+    assert "if: runner.os == 'Linux'" in prereq
+    assert "apt-get install -y bubblewrap" in prereq
+    assert "/proc/sys/kernel/apparmor_restrict_unprivileged_userns" in prereq
+    assert "sysctl -w kernel.apparmor_restrict_unprivileged_userns=0" in prereq
+
+
+@pytest.mark.parametrize("reason", [None, "worker isolation canary failed"])
+def test_preflight_keeps_bool_probe(rig, monkeypatch, reason):
+    monkeypatch.setattr(isolation, "isolation_unavailable_reason", lambda repo: reason)
+    assert preflight.probe_isolation(rig.repo) is (reason is None)
+    tracker = Mock(binary="bd")
+    if reason is None:
+        monkeypatch.setattr(preflight, "probe_transport", lambda: None)
+        preflight.check_start(
+            GitClient(rig.repo), tracker, "main", Mock(), CodeGraphMode.OFF
+        )
+    else:
+        with pytest.raises(preflight.StartupError, match="requires worker isolation"):
+            preflight.check_start(
+                GitClient(rig.repo), tracker, "main", Mock(), CodeGraphMode.OFF
+            )
+    assert tracker.method_calls == [call.require_parallel_guards()]

@@ -306,14 +306,22 @@ class WorkerSandbox:
             proc = await self._spawn(
                 profile, [_PYTHON, "-IS", "-c", script, json.dumps(config)]
             )
+            stage = "relay" if self.relay else "offline"
             try:
-                stdout, _ = await asyncio.wait_for(proc.communicate(), 15)
+                stdout, stderr = await asyncio.wait_for(proc.communicate(), 15)
+            except asyncio.TimeoutError as exc:
+                raise IsolationError(
+                    f"worker isolation canary failed (stage={stage}): "
+                    "timed out after 15s"
+                ) from exc
             finally:
                 if proc.returncode is None:
                     proc.kill()
                     await proc.wait()
             if proc.returncode or stdout.strip() != nonce.encode():
-                raise IsolationError("worker isolation canary failed")
+                raise IsolationError(
+                    _canary_failure(stage, proc.returncode, stderr or b"")
+                )
 
     async def start(self, argv: list[str]) -> asyncio.subprocess.Process:
         """Run a backend argv or offline check only after proving its profile."""
@@ -349,6 +357,18 @@ class WorkerSandbox:
             )
 
 
+_STDERR_TAIL = 2000
+
+
+def _canary_failure(stage: str, returncode: int | None, stderr: bytes) -> str:
+    """Name the failed stage, its exit status and a bounded stderr tail."""
+    tail = stderr[-_STDERR_TAIL:].decode("utf-8", errors="replace").strip()
+    return (
+        f"worker isolation canary failed (stage={stage}, "
+        f"returncode={returncode}): {tail or '<no stderr>'}"
+    )
+
+
 async def _probe(workspace: AttemptWorkspace) -> None:
     offline = WorkerSandbox(workspace)
     offline.spec.write_text("{}")
@@ -358,14 +378,14 @@ async def _probe(workspace: AttemptWorkspace) -> None:
         await worker._check(worker._profile(), synthetic=True)
 
 
-def probe_isolation(repo: Path) -> bool:
-    """No claims, external connections or provider credentials during the probe."""
+def isolation_unavailable_reason(repo: Path) -> str | None:
+    """Run the isolation probe and return why it failed, or None on success."""
     try:
         with AttemptWorkspace.disposable(
             RunStore(repo), GitClient(repo).head_oid()
         ) as ws:
             asyncio.run(_probe(ws))
-        return True
+        return None
     except (
         OSError,
         RuntimeError,
@@ -373,5 +393,10 @@ def probe_isolation(repo: Path) -> bool:
         asyncio.TimeoutError,
         subprocess.SubprocessError,
         StateError,
-    ):
-        return False
+    ) as exc:
+        return f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+
+
+def probe_isolation(repo: Path) -> bool:
+    """No claims, external connections or provider credentials during the probe."""
+    return isolation_unavailable_reason(repo) is None
