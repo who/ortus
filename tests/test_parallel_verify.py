@@ -5,18 +5,32 @@ import json
 import os
 import shlex
 import sys
+from functools import partial
 
 import pytest
 
 from ortus.core.checks import Confinement
-from ortus.core.codegraph import CodeGraphMode, CodeGraphProbe
+from ortus.core.codegraph import (
+    CodeGraphAdapter,
+    CodeGraphHealth,
+    CodeGraphMode,
+    CodeGraphProbe,
+)
+from ortus.core.parallel import run as parallel_run
+from ortus.core.parallel import verify
 from ortus.core.parallel.budget import SuiteBudget
-from ortus.core.parallel.prepare import prepare_candidate
+from ortus.core.parallel.events import EventLog
+from ortus.core.parallel.prepare import index_combined, prepare_candidate
+from ortus.core.parallel.publish import EXPORT_PATH, Publisher
+from ortus.core.parallel.reconcile import classify_preparation
+from ortus.core.parallel.sync import confirm_publication
+from ortus.core.parallel.workspace import AttemptWorkspace
 from ortus.core.parallel.scope import WorkScope
 from ortus.core.parallel.verify import affected_commands, verify_combined
 from tests.parallel_support import git
 from tests import test_parallel_prepare as preparation
 from tests.test_parallel_prepare import _candidate, _edit, _forecast, _upstream
+from tests.test_parallel_publish import _export, _guarded
 
 pytestmark = pytest.mark.integration
 rig = preparation.rig
@@ -25,6 +39,7 @@ _OFF = CodeGraphProbe(CodeGraphMode.OFF, False, False, False)
 # Proves every command ran through the confinement rather than on the host.
 _CONFINED = Confinement(("env", "ORTUS_CONFINED=1"), dict(os.environ))
 _PYTEST = f"{shlex.quote(sys.executable)} -m pytest"
+_TARGET = "dolt://tracker.example.invalid/ortus"
 
 
 def _criteria(checks: str, observable: str, targeted: str = "") -> str:
@@ -187,3 +202,113 @@ def test_policy(rig, tmp_path):
     unavailable, _ = _verify(claims, rig, prepared, confinement=bare)
     assert unavailable.verdict == "infrastructure"
     assert "unavailable programs" in unavailable.reason
+
+
+_INDEXING_CLI = """#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+repo = Path.cwd()
+assert sys.argv[-1] == str(repo)
+index = repo / ".codegraph"
+with open(os.environ["INDEX_LOG"], "a") as log:
+    log.write(f"{sys.argv[1]} {repo}\\n")
+if sys.argv[1] == "init":
+    index.mkdir()
+    (index / "graph.db").write_text("symbols")
+elif sys.argv[1] == "status":
+    print(json.dumps(dict(initialized=True, projectPath=str(repo), indexPath=str(index))))
+"""
+
+
+def _indexing_cli(tmp_path, monkeypatch, source=_INDEXING_CLI):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    cli = bin_dir / "codegraph"
+    cli.write_text(source)
+    cli.chmod(0o755)
+    log = tmp_path / "index.log"
+    log.touch()
+    monkeypatch.setenv("INDEX_LOG", str(log))
+    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ["PATH"])
+    return log
+
+
+def test_combined_index_prepare(rig, tmp_path, monkeypatch):
+    """Preparation indexes the combined checkout and leaves its tree untouched."""
+    log = _indexing_cli(tmp_path, monkeypatch)
+    files = {"check.sh": "grep -qx two shared\n"}
+    claims, receipt = _prepared(rig, files, _SEMANTIC)
+    plain = _prepare(claims, rig, receipt)
+    assert not (plain.checkout / ".codegraph").exists()
+    result = prepare_candidate(
+        claims, rig.run_id, receipt, codegraph=CodeGraphMode.REQUIRED
+    )
+    assert result.outcome == "prepared", result.reason
+    indexed = result.candidate
+    assert (indexed.checkout / ".codegraph").is_dir()
+    assert f"init {indexed.checkout}" in log.read_text()
+    assert indexed.tree_oid == plain.tree_oid
+    assert not git(indexed.checkout, "status", "--porcelain", "--untracked-files=all")
+    listed = git(indexed.checkout, "ls-tree", "-r", "--name-only", indexed.combined_oid)
+    assert ".codegraph" not in listed
+
+    # A second pass over the same checkout reuses its valid index.
+    index_combined(indexed.checkout, CodeGraphMode.REQUIRED)
+    assert f"sync {indexed.checkout}" in log.read_text()
+
+
+def test_combined_index_failure(rig, tmp_path, monkeypatch):
+    """A refused index build stops preparation with the real error text."""
+    _indexing_cli(
+        tmp_path, monkeypatch, "#!/bin/sh\necho 'index build refused' >&2\nexit 1\n"
+    )
+    claims, receipt = _prepared(rig, {"check.sh": "true\n"}, _SEMANTIC)
+    result = prepare_candidate(
+        claims, rig.run_id, receipt, codegraph=CodeGraphMode.REQUIRED
+    )
+    assert result.outcome == "stop"
+    assert "index build refused" in result.reason
+    failure = classify_preparation(result)
+    assert failure is not None and failure.kind == "infrastructure"
+    ws = AttemptWorkspace(rig.store, receipt.assignment.attempt_id)
+    assert not list(ws.root.glob("combined-*"))
+
+
+def test_combined_index_confirms(rig, tmp_path, monkeypatch):
+    """Production jobs=2 integration confirms a bead under required CodeGraph."""
+    log = _indexing_cli(tmp_path, monkeypatch)
+    _guarded(rig, monkeypatch)
+    monkeypatch.setattr(
+        CodeGraphAdapter, "health_check", lambda self, *a, **k: CodeGraphHealth(True)
+    )
+    monkeypatch.setattr(verify, "_sandboxed", lambda workspace: _CONFINED)
+    monkeypatch.setattr(
+        parallel_run, "Publisher", partial(Publisher, export=_export(rig))
+    )
+
+    def push(repo):
+        rig.tracker.sync("one")
+        return ""
+
+    monkeypatch.setattr(
+        parallel_run,
+        "confirm_publication",
+        partial(confirm_publication, push=push, target=lambda repo: _TARGET),
+    )
+    (rig.repo / ".beads").mkdir()
+    (rig.repo / EXPORT_PATH).write_text("{}\n", encoding="utf-8")
+    git(rig.repo, "add", "--", EXPORT_PATH)
+    git(rig.repo, "commit", "-qm", "Seed the tracker export")
+    git(rig.repo, "push", "-q", "origin", "main")
+    files = {"check.sh": "grep -qx two shared\n"}
+    claims, receipt = _prepared(rig, files, _SEMANTIC)
+    settings = parallel_run.Settings(None, CodeGraphMode.REQUIRED, 0.0, jobs=2)
+    services = parallel_run.production_services(rig.repo, rig.tracker, settings)
+    built = services(claims, rig.run_id, EventLog(tmp_path / "grind.log", run=rig.run_id))
+    outcome = asyncio.run(built.integrate(receipt))
+    assert outcome == "confirmed", rig.run.claims[0].current
+    assert "init " in log.read_text()
+    assert rig.tracker.show("one")["status"] == "closed"
+    published = git(rig.repo, "ls-tree", "-r", "--name-only", "main")
+    assert "check.sh" in published.split()
+    assert ".codegraph" not in published

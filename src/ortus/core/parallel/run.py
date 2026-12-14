@@ -11,6 +11,7 @@ workers and tracker; production dispatch builds them from the real backend.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import signal
@@ -43,7 +44,12 @@ from ortus.core.parallel.pool import (
     Validate,
     Workers,
 )
-from ortus.core.parallel.prepare import PreparedCandidate, prepare_candidate
+from ortus.core.parallel.prepare import (
+    PreparedCandidate,
+    _Stop,
+    index_combined,
+    prepare_candidate,
+)
 from ortus.core.parallel.preflight import StartupError
 from ortus.core.parallel.publish import Publisher
 from ortus.core.parallel.reconcile import (
@@ -59,7 +65,7 @@ from ortus.core.parallel.recover_publish import RECOVERY_COMMAND, Recheck, Recov
 from ortus.core.parallel.recovery import Restart, recover_run
 from ortus.core.parallel.scheduler import Reservations, read_queue
 from ortus.core.parallel.scope import WorkScope, parse_scope
-from ortus.core.parallel.state import Run, RunStore, StateError
+from ortus.core.parallel.state import Run, RunStore, StateError, _canonical
 from ortus.core.parallel.sync import confirm_publication
 from ortus.core.parallel.transport import ModelRelay
 from ortus.core.parallel.verify import CombinedVerification, verify_combined
@@ -361,6 +367,20 @@ def _scope(repo: Path, run: Run, attempt_id: str) -> WorkScope:
     return parse_scope(repo, json.loads(spec) if spec else {})
 
 
+def _record_tested(
+    store: RunStore, run_id: str, key: str, verdict: CombinedVerification
+) -> Run:
+    """Pin the passing combined commit as the attempt's tested candidate."""
+    digest = hashlib.sha256(_canonical(verdict.record())).hexdigest()
+    return store.advance(
+        store.load(run_id),
+        key,
+        "prepared",
+        checks=(digest,),
+        tested_oid=verdict.combined_oid,
+    )
+
+
 def publication_message(issue_id: str, prepared: PreparedCandidate) -> str:
     """Deterministic publication message that satisfies the repository rules."""
     named = prepared.paths[0] if prepared.paths else ".beads/issues.jsonl"
@@ -419,6 +439,17 @@ def production_services(
             )
 
         def recheck(prepared: PreparedCandidate) -> CombinedVerification:
+            # Recovery rebuilds its own combined checkout outside preparation.
+            try:
+                index_combined(prepared.checkout, settings.codegraph)
+            except _Stop as stop:
+                return CombinedVerification(
+                    "infrastructure",
+                    stop.result.reason,
+                    prepared.combined_oid,
+                    prepared.parent_oid,
+                    prepared.tree_oid,
+                )
             key = prepared.receipt.assignment.attempt_id
             scope = _scope(repo, store.load(run_id), key)
             return asyncio.run(budget.run(scope, lambda lease: check(prepared, lease)))
@@ -429,7 +460,9 @@ def production_services(
             failure: Failure | None = None
             for _ in range(_STALE_LIMIT):
                 prep = await loop.run_in_executor(
-                    None, lambda: prepare_candidate(claims, run_id, receipt)
+                    None, lambda: prepare_candidate(
+                        claims, run_id, receipt, codegraph=settings.codegraph
+                    )
                 )
                 failure = classify_preparation(prep)
                 if failure is None and prep.candidate is not None:
@@ -447,7 +480,8 @@ def production_services(
                     )
                     failure = classify_verification(verdict)
                     if failure is None:
-                        issue = store.load(run_id).owner(key).issue_id
+                        run = _record_tested(store, run_id, key, verdict)
+                        issue = run.owner(key).issue_id
                         published = Publisher(claims, run_id).commit_tested(
                             prepared, verdict, publication_message(issue, prepared)
                         )
@@ -456,6 +490,8 @@ def production_services(
                             return "confirmed" if done.outcome == "confirmed" else "pending"
                         if published.outcome == "pending":
                             return "pending"
+                        # Refused publication wrote nothing; reopen preparation.
+                        store.advance(store.load(run_id), key, "preparing")
                         failure = Failure("stale", published.reason)
                 decision = reconcile(claims, run_id, key, failure, base_oid=base_oid())
                 if decision.decision == "retry":

@@ -20,12 +20,14 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping
 
+from ortus.core.codegraph import CodeGraphMode
 from ortus.core.git import GitClient
 from ortus.core.parallel.claims import ClaimManager
 from ortus.core.parallel.contract import Assignment
@@ -393,18 +395,86 @@ def _combine(
     return head, tree, combined, checkout
 
 
+def _codegraph(checkout: Path, *args: str) -> bytes:
+    try:
+        proc = subprocess.run(
+            ["codegraph", *args, str(checkout)],
+            cwd=checkout,
+            env=_env(network=False),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=900,
+        )
+    except FileNotFoundError as exc:
+        raise _Stop("stop", "codegraph CLI is not on PATH") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise _Stop("stop", f"codegraph {args[0]} timed out") from exc
+    if proc.returncode != 0:
+        detail = _bounded(proc.stderr + proc.stdout) or f"exit {proc.returncode}"
+        raise _Stop("stop", f"codegraph {args[0]} failed: {detail}")
+    return proc.stdout
+
+
+def index_combined(checkout: Path, mode: CodeGraphMode) -> None:
+    """Build the combined checkout's own CodeGraph index, matching its commit.
+
+    The index is an untracked, excluded cache: it never reaches the pinned
+    tree or the published commit. A valid index left by an earlier pass over
+    the same checkout is refreshed rather than refused; a linked or foreign
+    one stops preparation with the real error.
+    """
+    if mode is CodeGraphMode.OFF:
+        return
+    index = checkout / ".codegraph"
+    exclude = checkout / ".git" / "info" / "exclude"
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    rule = "/.codegraph/"
+    if rule not in (exclude.read_text().splitlines() if exclude.is_file() else ()):
+        with exclude.open("a", encoding="utf-8") as stream:
+            stream.write(f"{rule}\n")
+    reused = os.path.lexists(index)
+    if not reused:
+        _codegraph(checkout, "init", "--yes", "--local-only")
+    if index.is_symlink() or not index.is_dir() or index.resolve() != index:
+        raise _Stop("stop", "missing or unsafe combined CodeGraph index")
+    for path in index.rglob("*"):
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode) or (
+            stat.S_ISREG(info.st_mode) and info.st_nlink != 1
+        ):
+            raise _Stop("stop", "linked combined CodeGraph index content")
+    if reused:
+        _codegraph(checkout, "sync")
+    try:
+        status = json.loads(_codegraph(checkout, "status", "--json"))
+    except ValueError as exc:
+        raise _Stop("stop", f"unreadable codegraph status: {exc}") from exc
+    if (
+        not isinstance(status, dict)
+        or status.get("initialized") is not True
+        or status.get("projectPath") != str(checkout)
+        or status.get("indexPath") != str(index)
+        or status.get("worktreeMismatch")
+    ):
+        raise _Stop("stop", "wrong CodeGraph checkout or index for the combined commit")
+    if _ok(checkout, "status", "--porcelain=v1", "-z", "--untracked-files=all"):
+        raise _Stop("stop", "CodeGraph index leaked into the combined tree")
+
+
 def prepare_candidate(
     claims: ClaimManager,
     run_id: str,
     receipt: CandidateReceipt,
     *,
     verifier: ScopeVerifier | None = None,
+    codegraph: CodeGraphMode = CodeGraphMode.OFF,
 ) -> Preparation:
     """Under grind_flock, revalidate one receipt and pin its combined commit.
 
     Writes nothing to the run store, the tracker or the primary checkout. A
-    prepared result keeps its disposable clone for combined verification;
-    every other outcome removes it and leaves the frozen handoff intact.
+    prepared result keeps its disposable clone, indexed for CodeGraph unless
+    ``codegraph`` is off, for combined verification; every other outcome
+    removes it and leaves the frozen handoff intact.
     """
     store = claims.store
     key = receipt.assignment.attempt_id
@@ -451,6 +521,7 @@ def prepare_candidate(
         head, tree, combined, checkout = _combine(
             claims, root, run.branch, receipt, patch, paths
         )
+        index_combined(checkout, codegraph)
     except _Stop as stop:
         if root is not None:
             shutil.rmtree(root, ignore_errors=True)
