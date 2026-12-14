@@ -92,11 +92,11 @@ def parse_scope(repo: Path, issue: Mapping[str, Any]) -> WorkScope:
     raw = metadata[_KEY]
     if not isinstance(raw, dict) or raw.keys() != {"revision", *_FIELDS}:
         return WorkScope("invalid")
-    for field in _FIELDS:
-        values = raw[field]
+    for name in _FIELDS:
+        values = raw[name]
         if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
             return WorkScope("invalid")
-    if not any(raw[field] for field in _FIELDS):
+    if not any(raw[name] for name in _FIELDS):
         return WorkScope("invalid")
     if any(
         not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]*", v)

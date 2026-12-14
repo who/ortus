@@ -14,6 +14,7 @@ import asyncio
 import json
 import os
 import signal
+import subprocess
 from collections.abc import Callable, Mapping
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
@@ -58,11 +59,12 @@ from ortus.core.parallel.recover_publish import RECOVERY_COMMAND, Recheck, Recov
 from ortus.core.parallel.recovery import Restart, recover_run
 from ortus.core.parallel.scheduler import Reservations, read_queue
 from ortus.core.parallel.scope import WorkScope, parse_scope
-from ortus.core.parallel.state import Run, RunStore
+from ortus.core.parallel.state import Run, RunStore, StateError
 from ortus.core.parallel.sync import confirm_publication
 from ortus.core.parallel.transport import ModelRelay
 from ortus.core.parallel.verify import CombinedVerification, verify_combined
 from ortus.core.parallel.worker import AttemptSupervisor, WorkerEvent
+from ortus.core.parallel.workspace import AttemptWorkspace
 
 #: Stale preparations refreshed before the candidate is parked for review.
 _STALE_LIMIT = 3
@@ -287,6 +289,9 @@ class _SupervisedWorkers:
         self._closing: set[asyncio.Task[None]] = set()
 
     async def launch(self, attempt_id: str) -> WorkerEvent | None:
+        refused = await asyncio.to_thread(self._allocate, attempt_id)
+        if refused is not None:
+            return refused
         stack = AsyncExitStack()
         try:
             relay = await stack.enter_async_context(ModelRelay())
@@ -308,6 +313,28 @@ class _SupervisedWorkers:
         else:
             await stack.aclose()
         return event
+
+    def _allocate(self, attempt_id: str) -> WorkerEvent | None:
+        """Give a claimed attempt its private checkout and index before launch.
+
+        Every launch passes here: first claims, retries and resumed retries. A
+        workspace finished before a coordinator restart is reused; a partial
+        one stays on disk for inspection and parks the attempt.
+        """
+        ws = AttemptWorkspace(self.supervisor.store, attempt_id)
+        try:
+            if os.path.lexists(ws.root):
+                if not (ws.root / "owner").is_file() or not ws.checkout.is_dir():
+                    raise StateError("partial workspace allocation left for inspection")
+                return None
+            ws.allocate(codegraph=self.settings.codegraph)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            reason = f"workspace allocation failed: {exc}"
+            store = self.supervisor.store
+            run = store.load(self.supervisor.run_id)
+            store.advance(run, attempt_id, "parked", stop_reason=reason)
+            return WorkerEvent(attempt_id, "failure", reason)
+        return None
 
     def poll(self, attempt_id: str) -> WorkerEvent | None:
         event = self.supervisor.poll(attempt_id)
