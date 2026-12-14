@@ -354,3 +354,89 @@ def test_bead_names_symbol() -> None:
             assert f"- AC-1 `{issue.check_command()}`" in packet["acceptance_criteria"]
             steps = packet["design"].split("## Ordered steps\n\n", 1)[1].split("\n\n", 1)[0]
             assert steps.startswith("1. ") and trial.LINES_MODULE not in steps
+
+
+def test_scope_declarations() -> None:
+    writes = {
+        queue: {issue.key: issue.scope()["writes"] for issue in trial.queue_fixture(queue)}
+        for queue in trial.QUEUES
+    }
+    for queue in trial.QUEUES:
+        for issue in trial.queue_fixture(queue):
+            scope = issue.scope()
+            assert scope == {
+                "writes": list(issue.owned), "changes": [], "uses": [], "exclusive": []
+            }
+            assert {e.path for e in issue.edits} <= set(scope["writes"])
+
+    independent = [set(w) for w in writes["independent"].values()]
+    assert len(independent) == 4
+    for n, left in enumerate(independent):
+        for right in independent[n + 1:]:
+            assert not left & right
+
+    ledger = "shared/ledger.txt"
+    shared = writes["shared"]
+    assert {k for k, w in shared.items() if ledger in w} == {"trial-s1", "trial-s2", "trial-s4"}
+    assert shared["trial-s3"] == ["shared/side.txt"]
+    contract = "conflict/contract.txt"
+    conflicting = writes["conflicting"]
+    assert {k for k, w in conflicting.items() if contract in w} == {"trial-c1", "trial-c2"}
+    assert conflicting["trial-c3"] == ["conflict/notes.txt"]
+
+
+def test_scope_attached_after_filing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[tuple] = []
+
+    def filer(repo: Path, packet: dict) -> str:
+        events.append(("file", packet["id"]))
+        return trial.json_filer(repo, packet)
+
+    def scoper(repo: Path, issue_id: str, declared: dict) -> None:
+        assert (repo / declared["writes"][0]).is_file()
+        events.append(("scope", issue_id, tuple(declared["writes"])))
+
+    manifest = trial.prepare_trial(
+        tmp_path / "trial", trial.Controls(model="m"), filer=filer, scoper=scoper
+    )
+    for queue in trial.QUEUES:
+        issues = trial.queue_fixture(queue)
+        mine = [e for e in events if e[1] in {i.key for i in issues}]
+        # Every bead and its edges exist before the first scope is sealed.
+        assert [e[0] for e in mine] == ["file"] * len(issues) + ["scope"] * len(issues)
+        assert mine[len(issues):] == [("scope", i.key, i.owned) for i in issues]
+        assert manifest["snapshots"][queue]["issues"] == [i.key for i in issues]
+
+    # Live prepare wires the real scoper; smoke prepare attaches nothing.
+    seen: dict = {}
+    monkeypatch.setattr(trial, "prepare_trial", lambda *a, **kw: seen.update(kw))
+    assert trial.main(["prepare", str(tmp_path / "live"), "--model", "m", "--live"]) == 0
+    assert seen["scoper"] is trial.bd_scoper and seen["filer"] is trial.bd_filer
+    assert trial.main(["prepare", str(tmp_path / "smoke"), "--model", "m"]) == 0
+    assert seen["scoper"] is None
+
+
+def test_scope_refusal_fails_prepare(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ortus.core.parallel import scope as scope_module
+
+    calls: list[tuple] = []
+
+    def attach(repo, issue_id, declared):
+        calls.append((issue_id, dict(declared)))
+        if issue_id == "trial-i2":
+            raise scope_module.ScopeAttachError("forecast is invalid; nothing was written")
+        return declared
+
+    monkeypatch.setattr(scope_module, "attach_scope", attach)
+    trial.bd_scoper(tmp_path, "trial-i1", {"writes": ["a"], "changes": [], "uses": [], "exclusive": []})
+    assert calls == [("trial-i1", {"writes": ["a"], "changes": [], "uses": [], "exclusive": []})]
+
+    root = tmp_path / "trial"
+    with pytest.raises(trial.TrialError, match="scope for trial-i2 refused"):
+        trial.prepare_trial(root, trial.Controls(model="m"), scoper=trial.bd_scoper)
+    assert not (root / "manifest.json").exists()
+    assert not (root / "snapshots").exists()

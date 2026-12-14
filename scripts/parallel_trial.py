@@ -143,6 +143,11 @@ class FixtureIssue:
             ),
         }
 
+    def scope(self) -> dict[str, list[str]]:
+        """The bead's declared parallel scope: it writes exactly its owned paths."""
+
+        return {"writes": list(self.owned), "changes": [], "uses": [], "exclusive": []}
+
 
 def queue_fixture(kind: str) -> tuple[FixtureIssue, ...]:
     """The deterministic beads of one queue kind."""
@@ -346,6 +351,26 @@ def bd_filer(repo: Path, packet: Mapping[str, Any]) -> str:
     return _run_bd(repo, *args).strip() or str(packet["id"])
 
 
+#: Seals one bead's declared parallel scope into the tracker; raises TrialError.
+Scoper = Callable[[Path, str, Mapping[str, Any]], None]
+
+
+def bd_scoper(repo: Path, issue_id: str, declared: Mapping[str, Any]) -> None:
+    """Real tracker: store ``parallel_scope_v1`` so the scheduler sees the writes.
+
+    Without it every bead parses as solo and the parallel cells measure serial
+    work. It runs after every bead and edge exists, since edges are part of
+    the revision the scope is sealed to.
+    """
+
+    from ortus.core.parallel.scope import ScopeAttachError, attach_scope
+
+    try:
+        attach_scope(repo, issue_id, declared)
+    except ScopeAttachError as exc:
+        raise TrialError(f"scope for {issue_id} refused: {exc}") from exc
+
+
 def _run_bd(repo: Path, *args: str) -> str:
     done = subprocess.run(
         ["bd", *args], cwd=repo, stdin=subprocess.DEVNULL, capture_output=True, text=True,
@@ -395,12 +420,18 @@ class Snapshot:
 
 
 def build_queue(
-    kind: str, dest: Path, *, filer: Filer = json_filer, indexer: Indexer | None = None
+    kind: str,
+    dest: Path,
+    *,
+    filer: Filer = json_filer,
+    indexer: Indexer | None = None,
+    scoper: Scoper | None = None,
 ) -> Snapshot:
     """Build one pristine queue: repository, tracker and bare origin together.
 
-    The index stays out of the seed commit through ``.git/info/exclude`` and
-    is built after the push, before the digest is taken.
+    Scopes are attached only once every bead of the queue is filed. The index
+    stays out of the seed commit through ``.git/info/exclude`` and is built
+    after the push, before the digest is taken.
     """
 
     if dest.exists():
@@ -421,6 +452,9 @@ def build_queue(
     (module.parent / "__init__.py").write_text("")
     module.write_text(lines_module(kind))
     ids = tuple(filer(repo, issue.packet()) for issue in issues)
+    if scoper is not None:
+        for issue_id, issue in zip(ids, issues):
+            scoper(repo, issue_id, issue.scope())
     exclude = repo / ".git" / "info" / "exclude"
     exclude.parent.mkdir(parents=True, exist_ok=True)
     with exclude.open("a") as handle:
@@ -706,6 +740,7 @@ def prepare_trial(
     repetitions: int = MIN_REPETITIONS,
     filer: Filer = json_filer,
     indexer: Indexer | None = None,
+    scoper: Scoper | None = None,
 ) -> dict[str, Any]:
     """Snapshot each queue once and write the trial manifest.
 
@@ -723,7 +758,9 @@ def prepare_trial(
     try:
         snapshots = {
             kind: asdict(
-                build_queue(kind, snapshot_root / kind, filer=filer, indexer=indexer)
+                build_queue(
+                    kind, snapshot_root / kind, filer=filer, indexer=indexer, scoper=scoper
+                )
             )
             for kind in QUEUES
         }
@@ -898,6 +935,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 repetitions=args.repetitions,
                 filer=bd_filer if args.live else json_filer,
                 indexer=codegraph_indexer if args.live else None,
+                scoper=bd_scoper if args.live else None,
             )
             print(f"prepared {args.root}")
         elif args.command == "run":
