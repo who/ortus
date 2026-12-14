@@ -9,11 +9,19 @@ import pytest
 
 from ortus.core.parallel import sync
 from ortus.core.parallel.claims import ClaimManager
+from ortus.core.parallel.pool import Integrated
 from ortus.core.parallel.publish import EXPORT_PATH, Publisher, pending_publications
 from ortus.core.parallel.scheduler import Reservations
 from ortus.core.parallel.sync import LOCAL, confirm_publication
 from tests.parallel_support import ParallelRig, git
-from tests.test_parallel_publish import ISSUE, MESSAGE, _export, _guarded, _prepared
+from tests.test_parallel_publish import (
+    ISSUE,
+    MESSAGE,
+    _export,
+    _guarded,
+    _pending_event,
+    _prepared,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -285,3 +293,24 @@ def test_destination_change_is_a_plan_gap(
     assert remote.tracker_pushes == 0 and remote.pushes == 0
     assert git(rig.repo, "rev-parse", "main") == parent
     _uncredited(rig, key)
+
+
+def test_pending_reason_of_failed_tracker_sync_reaches_the_event(
+    remote_rig: ParallelRig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    rig = remote_rig
+    remote = Remote(monkeypatch, rig)
+    key, _, _ = _published(rig)
+    remote.tracker_failure = "dolt remote unreachable"
+
+    confirmation = remote.confirm(key)
+    assert confirmation.outcome == "pending", confirmation
+
+    events = _pending_event(
+        tmp_path / "pool",
+        monkeypatch,
+        Integrated("pending", confirmation.reason, confirmation.path),
+    )
+
+    assert len(events) == 1
+    assert events[0].reason and "dolt remote unreachable" in events[0].reason

@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Callable, Literal
 from uuid import uuid4
 
-from ortus.core.bd import BdClient, BdError
+from ortus.core.bd import PROTECTED_TERMS_FILE, BdClient, BdError
 from ortus.core.git import GitClient
 from ortus.core.parallel.claims import ClaimManager
 from ortus.core.parallel.prepare import PreparedCandidate, _bounded, _env, _names
@@ -43,6 +43,9 @@ from ortus.core.parallel.verify import CombinedVerification
 from ortus.core.worker_guard import SUBJECT_LIMIT, commit_subject
 
 EXPORT_PATH = ".beads/issues.jsonl"
+#: Files the export itself writes. Publication never commits them, and a
+#: repository whose ignore rules do not cover them is not dirty because of them.
+EXPORT_OWNED: frozenset[str] = frozenset({PROTECTED_TERMS_FILE})
 PUBLICATION_REFS = "refs/ortus/publication/"
 MESSAGE_LIMIT = 8_000
 
@@ -255,7 +258,7 @@ class Publisher:
         dirty = git.dirty_paths()
         if dirty is None:
             raise _Halt("cannot read the primary checkout")
-        unexpected = sorted(dirty - allowed)
+        unexpected = sorted(dirty - allowed - EXPORT_OWNED)
         if unexpected:
             raise _Halt(
                 "primary checkout has edits outside the export",
@@ -483,6 +486,7 @@ class Publisher:
 
 
 __all__ = [
+    "EXPORT_OWNED",
     "EXPORT_PATH",
     "PUBLICATION_REFS",
     "Publication",

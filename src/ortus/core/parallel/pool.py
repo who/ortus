@@ -32,6 +32,22 @@ from ortus.core.parallel.worker import WorkerEvent
 Outcome = Literal["confirmed", "retry", "parked", "pending"]
 OUTCOMES: frozenset[str] = frozenset({"confirmed", "retry", "parked", "pending"})
 
+
+@dataclass(frozen=True)
+class Integrated:
+    """An integration outcome with the reason it stopped short, when known."""
+
+    outcome: Outcome
+    reason: str = ""
+    path: str = ""
+
+    def detail(self) -> str | None:
+        """The reason text, naming the path when one is known."""
+        if self.reason and self.path:
+            return f"{self.reason}: {self.path}"
+        return self.reason or self.path or None
+
+
 #: The supervisor polls every live group at least this often.
 MAX_INTERVAL = 1.0
 
@@ -48,7 +64,7 @@ class Workers(Protocol):
 
 #: Refresh eligibility and live reservations: the queue and its conflict edges.
 Intake = Callable[[Run], tuple[Iterable[Eligibility], Edges]]
-Integrate = Callable[[CandidateReceipt], Awaitable[Outcome]]
+Integrate = Callable[[CandidateReceipt], Awaitable["Outcome | Integrated"]]
 Validate = Callable[[ClaimManager, str, WorkerEvent], "CandidateReceipt | None"]
 #: Route a failed or plan-gap worker exit to review before its slot is reused.
 Park = Callable[[WorkerEvent], object]
@@ -308,7 +324,10 @@ class Coordinator:
         assert self._current is not None
         key, attempt_id = self._current
         self._current = None
-        outcome = task.result()
+        result = task.result()
+        if not isinstance(result, Integrated):
+            result = Integrated(result)
+        outcome = result.outcome
         if outcome not in OUTCOMES:
             raise StateError(f"unknown integration outcome {outcome!r}")
         run = self._run()
@@ -330,6 +349,7 @@ class Coordinator:
             issue=key,
             attempt=attempt_id,
             evidence=outcome,
+            reason=result.detail(),
         )
 
     def _record_wait(self, key: str, reason: str, blocker: str = "") -> None:

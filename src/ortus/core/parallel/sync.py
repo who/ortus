@@ -31,7 +31,7 @@ from typing import Any, Callable, Literal, Protocol
 
 from ortus.core.git import GitClient
 from ortus.core.parallel.prepare import _bounded, _env
-from ortus.core.parallel.publish import EXPORT_PATH
+from ortus.core.parallel.publish import EXPORT_OWNED, EXPORT_PATH
 from ortus.core.parallel.state import Run, RunStore, StateError, _canonical
 
 Outcome = Literal["confirmed", "pending", "refused"]
@@ -481,7 +481,7 @@ class _Sync:
         dirty = GitClient(self.repo).dirty_paths()
         if dirty is None:
             raise _Halt("cannot read the primary checkout")
-        return sorted(dirty)
+        return sorted(dirty - EXPORT_OWNED)
 
     def _only_owned_dirt(self, expected: str) -> None:
         """Only a byte-identical coordinator export may be dirty."""

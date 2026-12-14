@@ -46,6 +46,7 @@ from ortus.core.parallel import sync
 from ortus.core.parallel.claims import ClaimManager
 from ortus.core.parallel.prepare import PreparedCandidate, _bounded, _env, _names
 from ortus.core.parallel.publish import (
+    EXPORT_OWNED,
     EXPORT_PATH,
     Exporter,
     Publisher,
@@ -457,7 +458,7 @@ class _Replay:
         dirty = git.dirty_paths()
         if dirty is None:
             raise _Halt("cannot read the primary checkout")
-        foreign = sorted(dirty - allowed)
+        foreign = sorted(dirty - allowed - EXPORT_OWNED)
         if foreign:
             raise _Halt(
                 f"primary checkout has operator edits: {foreign[0]}",

@@ -38,6 +38,7 @@ from ortus.core.parallel.pool import (
     Cpu,
     Intake,
     Integrate,
+    Integrated,
     Outcome,
     Park,
     PoolResult,
@@ -454,7 +455,7 @@ def production_services(
             scope = _scope(repo, store.load(run_id), key)
             return asyncio.run(budget.run(scope, lambda lease: check(prepared, lease)))
 
-        async def integrate(receipt: CandidateReceipt) -> Outcome:
+        async def integrate(receipt: CandidateReceipt) -> Outcome | Integrated:
             key = receipt.assignment.attempt_id
             loop = asyncio.get_running_loop()
             failure: Failure | None = None
@@ -487,9 +488,13 @@ def production_services(
                         )
                         if published.outcome == "committed":
                             done = confirm_publication(store, run_id, key, bd)
-                            return "confirmed" if done.outcome == "confirmed" else "pending"
+                            if done.outcome == "confirmed":
+                                return "confirmed"
+                            return Integrated("pending", done.reason, done.path)
                         if published.outcome == "pending":
-                            return "pending"
+                            return Integrated(
+                                "pending", published.reason, published.path
+                            )
                         # Refused publication wrote nothing; reopen preparation.
                         store.advance(store.load(run_id), key, "preparing")
                         failure = Failure("stale", published.reason)

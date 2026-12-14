@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
+import subprocess
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,10 +13,11 @@ from typing import Any
 
 import pytest
 
-from ortus.core.bd import BdError
+from ortus.core.bd import PROTECTED_TERMS_FILE, BdError
 from ortus.core.parallel.claims import ClaimManager
-from ortus.core.parallel.events import EventLog
-from ortus.core.parallel.pool import Coordinator
+from ortus.core.parallel import sync
+from ortus.core.parallel.events import EventLog, read_events
+from ortus.core.parallel.pool import Coordinator, Integrated
 from ortus.core.parallel.prepare import PreparedCandidate
 from ortus.core.parallel.publish import (
     EXPORT_PATH,
@@ -24,6 +26,7 @@ from ortus.core.parallel.publish import (
     message_problem,
     pending_publications,
 )
+from ortus.core.parallel.sync import confirm_publication
 from ortus.core.parallel.verify import CombinedVerification
 from tests.parallel_support import ParallelRig, git
 from tests.test_parallel_pool import Workers, _intake, _validate
@@ -308,3 +311,138 @@ def test_pending_halts_dispatch(tmp_path: Path, monkeypatch) -> None:
     # c was never claimed.
     assert integrated == ["a"]
     assert workers.started == ["a", "b"]
+
+
+def _with_protected_terms(exporter):
+    """Export the way `BdClient.export_issues` does: it also writes the terms file."""
+
+    def run(repo: Path) -> str:
+        reason = exporter(repo)
+        (repo / PROTECTED_TERMS_FILE).write_text("/home/operator\n", encoding="utf-8")
+        return reason
+
+    return run
+
+
+@pytest.mark.parametrize("earlier_export", [False, True])
+def test_protected_terms_unignored_publishes_and_confirms(
+    rig: ParallelRig, monkeypatch: pytest.MonkeyPatch, earlier_export: bool
+) -> None:
+    key, prepared, verification = _prepared(rig, rig.manager)
+    terms = rig.repo / PROTECTED_TERMS_FILE
+    if earlier_export:
+        # A second publication in one run finds the first export's terms file.
+        terms.write_text("/home/operator\n", encoding="utf-8")
+    ignored = subprocess.run(
+        ["git", "check-ignore", "-q", PROTECTED_TERMS_FILE], cwd=rig.repo
+    )
+    assert ignored.returncode == 1, "this repository must not ignore the terms file"
+
+    publisher = Publisher(
+        rig.manager, rig.run_id, export=_with_protected_terms(_export(rig))
+    )
+    result = publisher.commit_tested(prepared, verification, MESSAGE)
+
+    assert result.outcome == "committed", result
+    oid = result.final_oid
+    published = git(rig.repo, "ls-tree", "-r", "--name-only", oid).split()
+    assert PROTECTED_TERMS_FILE not in published
+    assert sorted(published) == sorted([EXPORT_PATH, "x.py"])
+
+    def forbidden(*args: object, **kwargs: object):
+        raise AssertionError(f"remote command in a local-only repo: {args}")
+
+    monkeypatch.setattr(sync, "_remote_git", forbidden)
+    confirmed = confirm_publication(
+        rig.store, rig.run_id, key, rig.tracker, push=forbidden, target=forbidden
+    )
+
+    assert confirmed.outcome == "confirmed", confirmed
+    assert rig.run.owner(key).current.phase == "confirmed"
+    assert git(rig.repo, "rev-parse", "main") == oid
+    assert terms.read_text(encoding="utf-8") == "/home/operator\n"
+    status = git(rig.repo, "status", "--porcelain", "--untracked-files=all")
+    assert status.splitlines() == [f"?? {PROTECTED_TERMS_FILE}"]
+
+
+def test_protected_terms_tolerance_leaves_other_edits_unexpected(
+    rig: ParallelRig,
+) -> None:
+    key, prepared, verification = _prepared(rig, rig.manager)
+    exporter = _with_protected_terms(_export(rig))
+
+    def export(repo: Path) -> str:
+        (repo / ".beads" / "notes.txt").write_text("operator\n", encoding="utf-8")
+        return exporter(repo)
+
+    result = Publisher(rig.manager, rig.run_id, export=export).commit_tested(
+        prepared, verification, MESSAGE
+    )
+
+    assert result.outcome == "pending", result
+    assert result.path == ".beads/notes.txt"
+    assert rig.run.owner(key).current.actions[-1].name == "export"
+
+
+def _pending_event(tmp_path: Path, monkeypatch, outcome: Integrated):
+    """Run one integration that ends ``outcome`` and return its pending event."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    with ParallelRig(tmp_path, origin=False) as rig:
+        monkeypatch.setattr(rig.tracker, "no_snapshot", nullcontext, raising=False)
+        manager = ClaimManager(rig.store, rig.tracker)
+        workers = Workers(rig, manager)
+        rig.tracker.seed("a")
+        workers.finish.add("a")
+
+        async def integrate(receipt) -> Integrated:
+            return outcome
+
+        log = tmp_path / "grind.log"
+        coordinator = Coordinator(
+            manager,
+            rig.run_id,
+            workers=workers,
+            intake=_intake(rig),
+            integrate=integrate,
+            base_oid=lambda: "a" * 40,
+            events=EventLog(log, run=rig.run_id),
+            jobs=1,
+            tasks=0,
+            validate=_validate,
+            interval=0.01,
+        )
+        result = asyncio.run(asyncio.wait_for(coordinator.run(), 20))
+
+    assert result.pending == ("a",)
+    return [e for e in read_events(log) if e.action == "pending"]
+
+
+def test_pending_reason_of_publication_reaches_the_event(
+    rig: ParallelRig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key, prepared, verification = _prepared(rig, rig.manager)
+    exporter = _export(rig)
+
+    def export(repo: Path) -> str:
+        exporter(repo)
+        (repo / "notes.txt").write_text("operator\n", encoding="utf-8")
+        return ""
+
+    published = Publisher(rig.manager, rig.run_id, export=export).commit_tested(
+        prepared, verification, MESSAGE
+    )
+    assert published.outcome == "pending", published
+
+    events = _pending_event(
+        tmp_path / "pool",
+        monkeypatch,
+        Integrated("pending", published.reason, published.path),
+    )
+
+    assert len(events) == 1 and events[0].evidence == "pending"
+    assert events[0].reason == "primary checkout has edits outside the export: notes.txt"
+
+
+def test_pending_reason_absent_stays_null(tmp_path: Path, monkeypatch) -> None:
+    (event,) = _pending_event(tmp_path, monkeypatch, Integrated("pending"))
+    assert event.reason is None
