@@ -16,6 +16,7 @@ from typing import Any, Literal
 from ortus.core.checks import CriterionCheck, parse_criterion_checks
 from ortus.core.claude import ClaudeRunner
 from ortus.core.codegraph import (
+    CodeGraphCapability,
     CodeGraphMode,
     CodeGraphPhase,
     CodeGraphProbe,
@@ -28,6 +29,8 @@ from ortus.core.profiles import AgentProfile, Phase
 from ortus.core.prompts import PARALLEL_WORKER_PROMPT, bundled_prompt_text
 
 MAX_RESULT_BYTES = 1024 * 1024
+#: Every tool the worker's CodeGraph server must list, in its env syntax.
+WORKER_CODEGRAPH_TOOLS = ",".join(CodeGraphCapability.tools)
 
 
 class ContractError(ValueError):
@@ -226,6 +229,9 @@ class WorkerSpec:
             servers["codegraph"] = {
                 "command": str(_stage_codegraph(runtime)),
                 "args": ["serve", "--mcp", "--path", str(checkout), "--no-telemetry"],
+                # CodeGraph lists only codegraph_explore unless told otherwise;
+                # the phase contract's handshake needs codegraph_node.
+                "env": {"CODEGRAPH_MCP_TOOLS": WORKER_CODEGRAPH_TOOLS},
             }
         prompt = (
             bundled_prompt_text(PARALLEL_WORKER_PROMPT)

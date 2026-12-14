@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -10,7 +11,14 @@ from pathlib import Path
 
 import pytest
 
-from ortus.core.codegraph import CodeGraphMode, CodeGraphProbe, CodeGraphUnavailable
+from ortus.core.codegraph import (
+    CodeGraphCapability,
+    CodeGraphMode,
+    CodeGraphProbe,
+    CodeGraphUnavailable,
+    _rpc_recv,
+    _rpc_send,
+)
 from ortus.core.parallel.contract import (
     MAX_RESULT_BYTES,
     ContractError,
@@ -290,3 +298,69 @@ def test_retry_input(launch):
     )
     with pytest.raises(ContractError):
         spec.parse_result(_encode(_candidate(first)))
+
+
+def _worker_codegraph_server(launch, monkeypatch, tmp_path, cli_source: Path):
+    store, run, key = launch
+    cli = tmp_path / "bin/codegraph"
+    cli.parent.mkdir()
+    cli.symlink_to(cli_source)
+    monkeypatch.setenv("PATH", str(cli.parent))
+    graph = CodeGraphProbe(CodeGraphMode.REQUIRED, True, True, True)
+    argv = WorkerSpec.from_run(run, key, graph).prepare()
+    return json.loads(argv[argv.index("--mcp-config") + 1])["mcpServers"]["codegraph"]
+
+
+def test_parallel_worker_server_env_names_mcp_tools(launch, monkeypatch, tmp_path):
+    fake = tmp_path / "fake-codegraph"
+    fake.write_text("#!/bin/sh\nexit 0\n")
+    fake.chmod(0o700)
+    server = _worker_codegraph_server(launch, monkeypatch, tmp_path, fake)
+    tools = server["env"]["CODEGRAPH_MCP_TOOLS"].split(",")
+    assert "codegraph_node" in tools and "codegraph_explore" in tools
+    assert tools == list(CodeGraphCapability.tools)
+
+
+def test_parallel_worker_staged_server_lists_mcp_tools(launch, monkeypatch, tmp_path):
+    installed = shutil.which("codegraph")
+    if installed is None:
+        pytest.skip("codegraph CLI is not installed")
+    env = {**os.environ}
+    server = _worker_codegraph_server(
+        launch, monkeypatch, tmp_path, Path(installed).resolve()
+    )
+    repo = Path(__file__).resolve().parents[1]
+    args = list(server["args"])
+    args[args.index("--path") + 1] = str(repo)
+    env.update(server["env"])
+    proc = subprocess.Popen(
+        [server["command"], *args, "--no-watch"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        bufsize=0,
+    )
+    try:
+        _rpc_send(
+            proc,
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "ortus-test", "version": "0"},
+                },
+            },
+        )
+        _rpc_recv(proc, expected_id=1, timeout=60)
+        _rpc_send(proc, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+        _rpc_send(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        reply = _rpc_recv(proc, expected_id=2, timeout=60)
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
+    names = {tool["name"] for tool in reply["result"]["tools"]}
+    assert "codegraph_node" in names
