@@ -92,14 +92,14 @@ jobs:
       - name: Install CodeGraph
         run: |
           # Pinned like bd.
-          npm install --global @colbymchenry/codegraph@1.5.0
+          npm install --global @colbymchenry/codegraph@1.6.5
           codegraph --version
 
       - name: Build the CodeGraph index
         run: |
           # `.codegraph/` is gitignored, so a fresh checkout has no index and
           # required mode would abort. The `-i` flag is a deprecated no-op on
-          # 1.5.0 — indexing runs by default. A full index of this repo is
+          # 1.6.5 — indexing runs by default. A full index of this repo is
           # 129 files / ~0.2s locally, so it is cheap enough for every leg.
           codegraph init .
           codegraph status
@@ -194,7 +194,7 @@ jobs:
 
       - name: Install CodeGraph
         run: |
-          npm install --global @colbymchenry/codegraph@1.5.0
+          npm install --global @colbymchenry/codegraph@1.6.5
           codegraph --version
 
       - name: Build the CodeGraph index

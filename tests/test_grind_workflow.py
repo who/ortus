@@ -88,7 +88,7 @@ def test_grind_workflow_hydrates_installs_and_invokes_with_inputs() -> None:
     grind = jobs["grind"]
     assert "bd bootstrap --yes" in grind
     assert "run: bd import .beads/issues.jsonl" not in grind
-    assert "@colbymchenry/codegraph@1.5.0" in grind
+    assert "@colbymchenry/codegraph@1.6.5" in grind
     assert "bubblewrap" in grind
     assert "uv run ortus grind" in grind
     assert "--backend" in grind

@@ -2,7 +2,7 @@
 # Author allowlist: only GitHub login `who`. Anyone else gets a no-op
 # failure and never reaches `uv run ortus grind`. Enforced by the
 # allowlist job plus `if: github.actor == 'who'` on the grind job.
-# Pins match test.yml (bd 1.2.1, CodeGraph 1.5.0, setup-uv@v10.0.1,
+# Pins match test.yml (bd 1.2.1, CodeGraph 1.6.5, setup-uv@v10.0.1,
 # checkout@v7). Hydrate matches bead-from-issue.yml.
 # Secrets: XAI_API_KEY (grok), ANTHROPIC_API_KEY (claude),
 # OPENAI_API_KEY or CODEX_API_KEY (codex). Missing secret fails closed.
@@ -131,7 +131,7 @@ jobs:
 
       - name: Install CodeGraph
         run: |
-          npm install --global @colbymchenry/codegraph@1.5.0
+          npm install --global @colbymchenry/codegraph@1.6.5
           codegraph --version
 
       - name: Build the CodeGraph index
