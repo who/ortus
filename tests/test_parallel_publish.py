@@ -78,12 +78,14 @@ def _guarded(rig: ParallelRig, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(tracker, "close_owned", close_owned, raising=False)
 
 
-def _prepared(rig: ParallelRig, manager: ClaimManager):
+def _prepared(rig: ParallelRig, manager: ClaimManager, *, track_export: bool = True):
     """A claimed attempt in the prepared phase, with a real combined checkout."""
     (rig.repo / ".beads").mkdir()
-    (rig.repo / EXPORT_PATH).write_text("{}\n", encoding="utf-8")
     (rig.repo / "x.py").write_text("print('baseline')\n", encoding="utf-8")
-    git(rig.repo, "add", "--", EXPORT_PATH, "x.py")
+    if track_export:
+        (rig.repo / EXPORT_PATH).write_text("{}\n", encoding="utf-8")
+        git(rig.repo, "add", "--", EXPORT_PATH)
+    git(rig.repo, "add", "--", "x.py")
     git(rig.repo, "commit", "-qm", "Seed")
     parent = git(rig.repo, "rev-parse", "main")
 

@@ -445,17 +445,7 @@ class _Sync:
             data = target.read_bytes()
             if hashlib.sha256(data).hexdigest() != expected:
                 raise _Halt("export edited during confirmation", path=EXPORT_PATH)
-            restored = _git(
-                self.repo,
-                "restore",
-                "--source=HEAD",
-                "--staged",
-                "--worktree",
-                "--",
-                EXPORT_PATH,
-            )
-            if restored.returncode != 0:
-                raise _Halt(f"cannot reset the export: {_bounded(restored.stderr)}")
+            self._clear_export(target)
         # Abort on any edit that landed while the export was being reset.
         dirty = self._dirty()
         if dirty:
@@ -476,6 +466,35 @@ class _Sync:
             raise _Halt(
                 "primary did not land exactly on the publication", path=self.oid
             )
+
+    def _clear_export(self, target: Path) -> None:
+        """Return the export to HEAD's state, absent when HEAD does not track it.
+
+        A repository that never committed the export holds the regenerated one
+        as an untracked file, which ``git restore --source=HEAD`` cannot reset;
+        unstage and remove it instead so the fast-forward can write it.
+        """
+        tracked = _git(self.repo, "cat-file", "-e", f"HEAD:{EXPORT_PATH}")
+        if tracked.returncode == 0:
+            restored = _git(
+                self.repo,
+                "restore",
+                "--source=HEAD",
+                "--staged",
+                "--worktree",
+                "--",
+                EXPORT_PATH,
+            )
+            if restored.returncode != 0:
+                raise _Halt(f"cannot reset the export: {_bounded(restored.stderr)}")
+            return
+        _git(self.repo, "rm", "-q", "--cached", "--ignore-unmatch", "--", EXPORT_PATH)
+        try:
+            target.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise _Halt(f"cannot clear the untracked export: {exc}") from exc
 
     def _dirty(self) -> list[str]:
         dirty = GitClient(self.repo).dirty_paths()

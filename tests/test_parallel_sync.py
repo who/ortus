@@ -71,10 +71,12 @@ class Remote:
         )
 
 
-def _published(rig: ParallelRig) -> tuple[str, str, str]:
+def _published(
+    rig: ParallelRig, *, track_export: bool = True
+) -> tuple[str, str, str]:
     """A committed, pinned publication awaiting both syncs."""
     manager = ClaimManager(rig.store, rig.tracker)
-    key, prepared, verification = _prepared(rig, manager)
+    key, prepared, verification = _prepared(rig, manager, track_export=track_export)
     result = Publisher(manager, rig.run_id, export=_export(rig)).commit_tested(
         prepared, verification, MESSAGE
     )
@@ -314,3 +316,88 @@ def test_pending_reason_of_failed_tracker_sync_reaches_the_event(
 
     assert len(events) == 1
     assert events[0].reason and "dolt remote unreachable" in events[0].reason
+
+
+def _untracked_export(rig: ParallelRig) -> tuple[str, str, str]:
+    """A publication whose commit is the first to add the export."""
+    key, parent, oid = _published(rig, track_export=False)
+    assert git(rig.repo, "ls-files", "--", EXPORT_PATH) == ""
+    assert (
+        subprocess.run(
+            ["git", "cat-file", "-e", f"{parent}:{EXPORT_PATH}"], cwd=rig.repo
+        ).returncode
+        != 0
+    )
+    git(rig.repo, "cat-file", "-e", f"{oid}:{EXPORT_PATH}")
+    assert (rig.repo / EXPORT_PATH).exists()
+    return key, parent, oid
+
+
+def _lands_with_export(rig: ParallelRig, oid: str) -> None:
+    published = git(rig.repo, "show", f"{oid}:{EXPORT_PATH}")
+    assert (rig.repo / EXPORT_PATH).read_text(encoding="utf-8").rstrip(
+        "\n"
+    ) == published
+
+
+def test_untracked_export_confirms(
+    remote_rig: ParallelRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = remote_rig
+    remote = Remote(monkeypatch, rig)
+    key, _, oid = _untracked_export(rig)
+
+    result = remote.confirm(key)
+
+    assert result.outcome == "confirmed", result
+    assert git(rig.origin, "rev-parse", "main") == oid
+    _credited(rig, key, oid)
+    _lands_with_export(rig, oid)
+
+
+def test_untracked_export_replayed_confirmation(
+    remote_rig: ParallelRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = remote_rig
+    remote = Remote(monkeypatch, rig)
+    key, parent, oid = _untracked_export(rig)
+    store = rig.store
+    original = store.receipt
+
+    def crash(run, attempt_id, name, detail, **kwargs):
+        if name == "confirmation":
+            raise OSError("coordinator killed")
+        return original(run, attempt_id, name, detail, **kwargs)
+
+    store.receipt = crash  # type: ignore[method-assign]
+    lost = remote.confirm(key)
+    assert lost.outcome == "pending", lost
+    _uncredited(rig, key)
+    store.receipt = original  # type: ignore[method-assign]
+
+    result = remote.confirm(key)
+
+    assert result.outcome == "confirmed", result
+    assert remote.pushes == 1
+    _credited(rig, key, oid)
+    _lands_with_export(rig, oid)
+
+
+def test_untracked_export_local(
+    local_rig: ParallelRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = local_rig
+
+    def forbidden(*args: object, **kwargs: object):
+        raise AssertionError(f"remote command in a local-only repo: {args}")
+
+    monkeypatch.setattr(sync, "_remote_git", forbidden)
+    key, _, oid = _untracked_export(rig)
+
+    result = confirm_publication(
+        rig.store, rig.run_id, key, rig.tracker, push=forbidden, target=forbidden
+    )
+
+    assert result.outcome == "confirmed", result
+    _credited(rig, key, oid)
+    _lands_with_export(rig, oid)
