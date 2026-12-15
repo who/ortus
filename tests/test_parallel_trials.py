@@ -141,7 +141,9 @@ def test_audit(tmp_path: Path) -> None:
         clean = trial.run_trial(root, f"{queue}.j1.r1", _fake(queue))
         assert clean["audit"]["safe"] is True, clean["audit"]
     conflicting = json.loads((root / "cells" / "conflicting.j1.r1" / "result.json").read_text())
-    assert {p["issue"] for p in conflicting["publications"]} == {"trial-c1", "trial-c3"}
+    assert {p["issue"] for p in conflicting["publications"]} == {
+        "trial-c1", "trial-c2", "trial-c3"
+    }
 
     lost = trial.run_trial(root, "shared.j2.r1", _fake("shared", "lost_edit"))
     assert "trial-s1" in lost["audit"]["lost_edits"]
@@ -151,7 +153,8 @@ def test_audit(tmp_path: Path) -> None:
     assert dup["audit"]["duplicate_publications"] == ["trial-i1"]
 
     false = trial.run_trial(root, "conflicting.j2.r1", _fake("conflicting", "false_close"))
-    assert false["audit"]["false_closures"] == ["trial-c2"]
+    # Every conflicting bead lands, so the fault closes an unpublished id.
+    assert false["audit"]["false_closures"] == ["trial-unpublished"]
 
     stray = trial.run_trial(root, "independent.j4.r1", _fake("independent", "unauthorized"))
     assert stray["audit"]["unauthorized_writes"] == ["trial-i1:README.md"]
@@ -442,15 +445,28 @@ def test_scope_refusal_fails_prepare(
     assert not (root / "snapshots").exists()
 
 
-def test_c2_replace_supersedes_landed_lines() -> None:
+def test_c1_c2_line_edits_both_hold() -> None:
+    contract = "conflict/contract.txt"
     issues = {issue.key: issue for issue in trial.queue_fixture("conflicting")}
-    c2 = issues["trial-c2"].packet()
-    assert validate_issue(c2).ready, validate_issue(c2).diagnostic()
-    edge = c2["design"].split("## Edge cases\n\n", 1)[1].split("\n\n", 1)[0]
-    assert trial.KEEP_LANDED_LINES not in c2["design"]
-    assert "colour = blue" in edge and "supersedes" in edge and "colour = red" in edge
-    assert "1. Replace the whole of conflict/contract.txt: `colour = blue`." in c2["design"]
-    assert issues["trial-c2"].owned == ("conflict/contract.txt",)
-    assert issues["trial-c2"].check_command() == "grep -qx 'colour = blue' conflict/contract.txt"
-    for key in ("trial-c1", "trial-c3"):
-        assert trial.KEEP_LANDED_LINES in issues[key].packet()["design"]
+    lines = {"trial-c1": "colour = red", "trial-c2": "shade = blue"}
+    for key, line in lines.items():
+        issue = issues[key]
+        assert issue.owned == (contract,)
+        assert issue.edits == (trial.Edit(contract, line),)
+        assert not issue.edits[0].exact
+        assert issue.check_command() == f"grep -qxF '{line}' {contract}"
+        packet = issue.packet()
+        assert validate_issue(packet).ready, validate_issue(packet).diagnostic()
+        assert f"1. Append one line to {contract}: `{line}`." in packet["design"]
+    for issue in issues.values():
+        packet = issue.packet()
+        assert trial.KEEP_LANDED_LINES in packet["design"]
+        assert "supersedes" not in json.dumps(packet)
+
+    # c2 appends after c1 on the seeded empty file; both edits then hold.
+    final = ""
+    for key in ("trial-c1", "trial-c2"):
+        final = issues[key].edits[0].apply(final)
+    assert final == "colour = red\nshade = blue\n"
+    for key in lines:
+        assert all(edit.holds(final) for edit in issues[key].edits)

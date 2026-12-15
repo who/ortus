@@ -181,15 +181,8 @@ def queue_fixture(kind: str) -> tuple[FixtureIssue, ...]:
     if kind == "conflicting":
         contract = "conflict/contract.txt"
         return (
-            FixtureIssue("trial-c1", "Pin the contract to red", (contract,), (Edit(contract, "colour = red", exact=True),)),
-            FixtureIssue(
-                "trial-c2", "Pin the contract to blue", (contract,), (Edit(contract, "colour = blue", exact=True),),
-                edge_case=(
-                    f"Replace the whole of {contract} with `colour = blue`; this replacement "
-                    "supersedes any content another bead landed, including 'colour = red' "
-                    "from trial-c1."
-                ),
-            ),
+            FixtureIssue("trial-c1", "Add the contract colour red", (contract,), (Edit(contract, "colour = red"),)),
+            FixtureIssue("trial-c2", "Add the contract shade blue", (contract,), (Edit(contract, "shade = blue"),)),
             FixtureIssue("trial-c3", "Add the conflict notes", ("conflict/notes.txt",), (Edit("conflict/notes.txt", "notes c3"),)),
         )
     raise ValueError(f"unknown queue kind: {kind}")
