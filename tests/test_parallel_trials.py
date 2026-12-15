@@ -440,3 +440,17 @@ def test_scope_refusal_fails_prepare(
         trial.prepare_trial(root, trial.Controls(model="m"), scoper=trial.bd_scoper)
     assert not (root / "manifest.json").exists()
     assert not (root / "snapshots").exists()
+
+
+def test_c2_replace_supersedes_landed_lines() -> None:
+    issues = {issue.key: issue for issue in trial.queue_fixture("conflicting")}
+    c2 = issues["trial-c2"].packet()
+    assert validate_issue(c2).ready, validate_issue(c2).diagnostic()
+    edge = c2["design"].split("## Edge cases\n\n", 1)[1].split("\n\n", 1)[0]
+    assert trial.KEEP_LANDED_LINES not in c2["design"]
+    assert "colour = blue" in edge and "supersedes" in edge and "colour = red" in edge
+    assert "1. Replace the whole of conflict/contract.txt: `colour = blue`." in c2["design"]
+    assert issues["trial-c2"].owned == ("conflict/contract.txt",)
+    assert issues["trial-c2"].check_command() == "grep -qx 'colour = blue' conflict/contract.txt"
+    for key in ("trial-c1", "trial-c3"):
+        assert trial.KEEP_LANDED_LINES in issues[key].packet()["design"]

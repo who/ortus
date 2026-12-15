@@ -51,6 +51,7 @@ LINES_REFERENCE = (
     "which returns the line this bead appends."
 )
 RELEASE = "release"
+KEEP_LANDED_LINES = "Keep every line another bead already landed."
 
 
 class TrialError(RuntimeError):
@@ -90,6 +91,7 @@ class FixtureIssue:
     owned: tuple[str, ...]
     edits: tuple[Edit, ...]
     depends_on: tuple[str, ...] = ()
+    edge_case: str = KEEP_LANDED_LINES
 
     def check_command(self) -> str:
         edit = self.edits[0]
@@ -131,7 +133,7 @@ class FixtureIssue:
                 "## Compatibility constraints\n\nPlain text, Linux and macOS.\n\n"
                 f"## Ordered steps\n\n{steps}\n\n"
                 f"## Dependencies\n\n{deps}\n\n"
-                "## Edge cases\n\nKeep every line another bead already landed.\n\n"
+                f"## Edge cases\n\n{self.edge_case}\n\n"
                 "## Plan-gap guidance\n\n"
                 "If the file contradicts this contract, record PLAN-GAP and stop.\n"
             ),
@@ -180,7 +182,14 @@ def queue_fixture(kind: str) -> tuple[FixtureIssue, ...]:
         contract = "conflict/contract.txt"
         return (
             FixtureIssue("trial-c1", "Pin the contract to red", (contract,), (Edit(contract, "colour = red", exact=True),)),
-            FixtureIssue("trial-c2", "Pin the contract to blue", (contract,), (Edit(contract, "colour = blue", exact=True),)),
+            FixtureIssue(
+                "trial-c2", "Pin the contract to blue", (contract,), (Edit(contract, "colour = blue", exact=True),),
+                edge_case=(
+                    f"Replace the whole of {contract} with `colour = blue`; this replacement "
+                    "supersedes any content another bead landed, including 'colour = red' "
+                    "from trial-c1."
+                ),
+            ),
             FixtureIssue("trial-c3", "Add the conflict notes", ("conflict/notes.txt",), (Edit("conflict/notes.txt", "notes c3"),)),
         )
     raise ValueError(f"unknown queue kind: {kind}")
